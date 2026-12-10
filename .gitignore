@@ -1,0 +1,115 @@
+# Project-specific: kept local, not pushed to GitHub
+docs/
+AGENTS.md
+GEMINI.md
+
+# Secrets and environment (NEVER commit)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+
+# GitHub App private key and similar credentials
+github-app*.pem
+secrets/
+.secrets/
+credentials.json
+service-account*.json
+
+# Python (services/api, services/agent-worker, services/sandbox-worker)
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.venv/
+venv/
+env/
+ENV/
+*.egg-info/
+.eggs/
+build/
+dist/
+pip-wheel-metadata/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+.tox/
+.ipynb_checkpoints/
+
+# Node / Next.js (apps/web, packages/*)
+node_modules/
+.next/
+out/
+.turbo/
+.vercel/
+.pnpm-store/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+*.tsbuildinfo
+next-env.d.ts
+coverage/
+
+# Docker / local infrastructure
+docker-compose.override.yml
+infra/**/data/
+postgres_data/
+redis_data/
+pgdata/
+*.rdb
+*.aof
+
+# Runtime artifacts produced by the app itself
+# ============================================================
+# Sandbox workspaces, cloned repos, run logs, stored artifacts
+workspaces/
+sandbox-workspaces/
+repos/
+artifacts/
+run-logs/
+*.log
+logs/
+tmp/
+.tmp/
+
+# LangGraph / checkpoint and cache files (local dev)
+*.sqlite
+*.sqlite3
+*.db
+.cache/
+.langgraph_api/
+
+# Evaluation outputs (keep the dataset, ignore generated results)
+eval-results/
+evaluation-output/
+
+# ============================================================
+# Editors, IDEs, AI tools
+# ============================================================
+.vscode/*
+!.vscode/settings.json.example
+.idea/
+*.swp
+*.swo
+*~
+.antigravity/
+.gemini/
+.cursor/
+.claude/
+
+# ============================================================
+# OS files
+# ============================================================
+.DS_Store
+Thumbs.db
+desktop.ini
