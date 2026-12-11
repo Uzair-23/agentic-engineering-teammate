@@ -504,3 +504,43 @@ async def test_redis_daily_quota_store_uses_pacific_date_key() -> None:
     assert await store.reserve("gemini", day_key, 20) is True
     assert await store.reserve("gemini", day_key, 20) is False
     assert redis_mock.eval.call_args_list[0].args[2] == "llm:rpd:gemini:2026-12-11"
+
+
+@pytest.mark.asyncio
+async def test_router_never_instantiates_or_calls_groq_when_fallback_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from llm.groq import GroqProvider
+    from llm.router import create_router
+
+    init_calls = 0
+    original_init = GroqProvider.__init__
+
+    def tracked_init(self: GroqProvider, *args: Any, **kwargs: Any) -> None:
+        nonlocal init_calls
+        init_calls += 1
+        original_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(GroqProvider, "__init__", tracked_init)
+
+    transient = TransientProviderError("gemini", "gemini-configured", "down", status_code=503)
+    primary = FakeProvider([transient, transient, transient])
+
+    clock, fake_sleep, _sleeps = _make_clock_and_sleep()
+    settings = _make_settings(fallback_enabled=False, max_retries=2)
+    router = create_router(
+        settings,
+        daily_quota_store=InMemoryDailyQuotaStore(),
+        primary_provider=primary,
+        sleep=fake_sleep,
+        clock=clock,
+    )
+
+    assert router.fallback_provider is None
+    assert init_calls == 0
+
+    with pytest.raises(TransientProviderError):
+        await router.generate(_make_request())
+
+    assert init_calls == 0
+    assert len(primary.calls) == 3

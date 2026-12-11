@@ -11,6 +11,7 @@ from llm.errors import (
     TransientProviderError,
 )
 from llm.gemini import GeminiProvider
+from llm.groq import GroqProvider
 from llm.rate_limit import (
     DailyQuotaStore,
     InMemoryDailyQuotaStore,
@@ -20,12 +21,13 @@ from llm.rate_limit import (
     SlidingWindowRateLimiter,
     pacific_date_key,
 )
-from llm.router import LLMRouter
+from llm.router import LLMRouter, create_router
 
 __all__ = [
     "BudgetExceededError",
     "DailyQuotaStore",
     "GeminiProvider",
+    "GroqProvider",
     "InMemoryDailyQuotaStore",
     "LLMProvider",
     "LLMProviderError",
@@ -42,5 +44,6 @@ __all__ = [
     "StructuredOutputError",
     "TaskTokenBudget",
     "TransientProviderError",
+    "create_router",
     "pacific_date_key",
 ]

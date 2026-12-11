@@ -75,6 +75,7 @@ class WorkerSettings(BaseSettings):
     LLM_FALLBACK_RPD: int = Field(gt=0)
     LLM_FALLBACK_TPM: int = Field(gt=0)
     LLM_FALLBACK_TPD: int = Field(gt=0)
+    LLM_FALLBACK_MAX_COMPLETION_TOKENS: int = Field(default=2000, gt=0)
 
     TASK_TOKEN_BUDGET: int = Field(gt=0)
     LLM_REQUEST_TIMEOUT_SECONDS: float = Field(gt=0.0)
@@ -104,6 +105,10 @@ class WorkerSettings(BaseSettings):
                 raise ValueError(
                     "GROQ_API_KEY must be set when LLM_FALLBACK_ENABLED is true",
                 )
+        if self.LLM_FALLBACK_MAX_COMPLETION_TOKENS > self.LLM_FALLBACK_TPM // 2:
+            raise ValueError(
+                "LLM_FALLBACK_MAX_COMPLETION_TOKENS must be at most half of LLM_FALLBACK_TPM",
+            )
         return self
 
 

@@ -101,6 +101,7 @@ def test_llm_fallback_enabled_defaults_to_false(monkeypatch: pytest.MonkeyPatch)
         ("LLM_PRIMARY_RPM", "0"),
         ("TASK_TOKEN_BUDGET", "-10"),
         ("LLM_REQUEST_TIMEOUT_SECONDS", "0"),
+        ("LLM_FALLBACK_MAX_COMPLETION_TOKENS", "4001"),
         ("ENVIRONMENT", "local"),
         ("LOG_LEVEL", "VERBOSE"),
     ],

@@ -18,6 +18,8 @@ from llm.errors import (
     StructuredOutputError,
     TransientProviderError,
 )
+from llm.gemini import GeminiProvider
+from llm.groq import GroqProvider
 from llm.rate_limit import (
     DailyQuotaStore,
     ProviderRateConfig,
@@ -32,6 +34,7 @@ _LOGGER = structlog.get_logger("agent_worker.llm.router")
 class _CallStats:
     input_tokens: int = 0
     output_tokens: int = 0
+    reasoning_tokens: int = 0
     retries: int = 0
 
 
@@ -45,6 +48,7 @@ class LLMRouter:
         primary_provider: LLMProvider,
         daily_quota_store: DailyQuotaStore,
         fallback_provider: LLMProvider | None = None,
+        fallback_factory: Callable[[], LLMProvider] | None = None,
         budget_tracker: TaskTokenBudget | None = None,
         rate_limiter: ProviderRateLimiter | None = None,
         sleep: Callable[[float], Awaitable[None]] | None = None,
@@ -58,7 +62,17 @@ class LLMRouter:
     ) -> None:
         self._settings = settings
         self._primary = primary_provider
-        self._fallback = fallback_provider
+        # Strictly gate fallback instantiation on LLM_FALLBACK_ENABLED=true.
+        if settings.LLM_FALLBACK_ENABLED:
+            if fallback_provider is not None:
+                self._fallback: LLMProvider | None = fallback_provider
+            elif fallback_factory is not None:
+                self._fallback = fallback_factory()
+            else:
+                self._fallback = None
+        else:
+            self._fallback = None
+
         self._sleep = sleep if sleep is not None else asyncio.sleep
         self._clock = clock if clock is not None else time.monotonic
         self._rand_fn = rand_fn if rand_fn is not None else random.uniform
@@ -108,6 +122,10 @@ class LLMRouter:
     @property
     def budget(self) -> TaskTokenBudget:
         return self._budget
+
+    @property
+    def fallback_provider(self) -> LLMProvider | None:
+        return self._fallback
 
     def _compute_backoff_delay(self, attempt: int, retry_after: float | None) -> float:
         cap = min(self._backoff_max_seconds, self._backoff_base_seconds * (2**attempt))
@@ -183,6 +201,7 @@ class LLMRouter:
                 if err.usage is not None:
                     stats.input_tokens += err.usage.input_tokens
                     stats.output_tokens += err.usage.output_tokens
+                    stats.reasoning_tokens += err.usage.reasoning_tokens
                     self._budget.record_usage(request.task_id, err.usage)
                     self._rate_limiter.reconcile_tokens(window_entry, err.usage.total_tokens)
                 else:
@@ -212,9 +231,17 @@ class LLMRouter:
 
             stats.input_tokens += response.usage.input_tokens
             stats.output_tokens += response.usage.output_tokens
+            stats.reasoning_tokens += response.usage.reasoning_tokens
             self._budget.record_usage(request.task_id, response.usage)
             self._rate_limiter.reconcile_tokens(window_entry, response.usage.total_tokens)
             return response
+
+    def _prepare_fallback_request(self, request: LLMRequest) -> LLMRequest:
+        cap = self._settings.LLM_FALLBACK_MAX_COMPLETION_TOKENS
+        effective_max = (
+            min(request.max_output_tokens, cap) if request.max_output_tokens is not None else cap
+        )
+        return request.model_copy(update={"max_output_tokens": effective_max})
 
     async def generate(self, request: LLMRequest) -> LLMResponse:
         """Route a model request through budgets, rate limits, retries, and gated fallback."""
@@ -240,10 +267,11 @@ class LLMRouter:
                 fallback_used = True
                 active_provider = self._fallback_config.provider
                 active_model = self._fallback_config.model
+                fallback_request = self._prepare_fallback_request(request)
                 return await self._execute_provider(
                     self._fallback,
                     self._fallback_config,
-                    request,
+                    fallback_request,
                     stats,
                 )
         except Exception as exc:
@@ -265,9 +293,36 @@ class LLMRouter:
                 model=active_model,
                 input_tokens=stats.input_tokens,
                 output_tokens=stats.output_tokens,
+                reasoning_tokens=stats.reasoning_tokens,
                 latency_ms=latency_ms,
                 retries=stats.retries,
                 estimated_cost=estimated_cost,
                 fallback_used=fallback_used,
                 outcome=outcome,
             )
+
+
+def create_router(
+    settings: WorkerSettings,
+    *,
+    daily_quota_store: DailyQuotaStore,
+    primary_provider: LLMProvider | None = None,
+    fallback_factory: Callable[[], LLMProvider] | None = None,
+    sleep: Callable[[float], Awaitable[None]] | None = None,
+    clock: Callable[[], float] | None = None,
+) -> LLMRouter:
+    """Build an LLMRouter with lazy fallback construction gated by LLM_FALLBACK_ENABLED."""
+    resolved_primary = (
+        primary_provider if primary_provider is not None else GeminiProvider(settings)
+    )
+    resolved_fallback_factory = (
+        fallback_factory if fallback_factory is not None else (lambda: GroqProvider(settings))
+    )
+    return LLMRouter(
+        settings,
+        primary_provider=resolved_primary,
+        fallback_factory=resolved_fallback_factory,
+        daily_quota_store=daily_quota_store,
+        sleep=sleep,
+        clock=clock,
+    )
