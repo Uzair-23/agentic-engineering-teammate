@@ -146,6 +146,8 @@ class GeminiProvider:
         self,
         raw_text: str,
         schema: type[BaseModel],
+        *,
+        usage: LLMUsage | None = None,
     ) -> BaseModel:
         cleaned = _strip_json_fences(raw_text)
         if not cleaned:
@@ -154,6 +156,7 @@ class GeminiProvider:
                 self._model,
                 f"Model returned empty output for {schema.__name__}",
                 raw_length=len(raw_text),
+                usage=usage,
             )
         try:
             return schema.model_validate_json(cleaned)
@@ -163,6 +166,7 @@ class GeminiProvider:
                 self._model,
                 f"Output failed {schema.__name__} schema validation ({exc.error_count()} errors)",
                 raw_length=len(raw_text),
+                usage=usage,
             ) from exc
 
     def _map_error(self, exc: Exception) -> LLMProviderError:
@@ -251,7 +255,11 @@ class GeminiProvider:
             usage = _extract_usage(raw_response)
             finish_reason = _extract_finish_reason(raw_response)
             parsed = (
-                self._parse_structured_output(raw_text, request.response_schema)
+                self._parse_structured_output(
+                    raw_text,
+                    request.response_schema,
+                    usage=usage,
+                )
                 if request.response_schema is not None
                 else None
             )

@@ -1,0 +1,273 @@
+from __future__ import annotations
+
+import asyncio
+import random
+import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+
+import structlog
+
+from core.config import WorkerSettings
+from llm.base import LLMProvider, LLMRequest, LLMResponse
+from llm.budget import TaskTokenBudget
+from llm.errors import (
+    BudgetExceededError,
+    PermanentProviderError,
+    RateLimitExceededError,
+    StructuredOutputError,
+    TransientProviderError,
+)
+from llm.rate_limit import (
+    DailyQuotaStore,
+    ProviderRateConfig,
+    ProviderRateLimiter,
+    SlidingWindowRateLimiter,
+)
+
+_LOGGER = structlog.get_logger("agent_worker.llm.router")
+
+
+@dataclass
+class _CallStats:
+    input_tokens: int = 0
+    output_tokens: int = 0
+    retries: int = 0
+
+
+class LLMRouter:
+    """Central gateway for all hosted LLM calls with budgets, retries, limits, and fallback."""
+
+    def __init__(
+        self,
+        settings: WorkerSettings,
+        *,
+        primary_provider: LLMProvider,
+        daily_quota_store: DailyQuotaStore,
+        fallback_provider: LLMProvider | None = None,
+        budget_tracker: TaskTokenBudget | None = None,
+        rate_limiter: ProviderRateLimiter | None = None,
+        sleep: Callable[[float], Awaitable[None]] | None = None,
+        clock: Callable[[], float] | None = None,
+        rand_fn: Callable[[float, float], float] | None = None,
+        max_transient_retries: int | None = None,
+        backoff_base_seconds: float = 1.0,
+        backoff_max_seconds: float = 30.0,
+        max_rate_limit_wait_seconds: float | None = None,
+        max_structured_retries: int = 1,
+    ) -> None:
+        self._settings = settings
+        self._primary = primary_provider
+        self._fallback = fallback_provider
+        self._sleep = sleep if sleep is not None else asyncio.sleep
+        self._clock = clock if clock is not None else time.monotonic
+        self._rand_fn = rand_fn if rand_fn is not None else random.uniform
+        self._max_transient_retries = (
+            max_transient_retries
+            if max_transient_retries is not None
+            else settings.LLM_MAX_TRANSIENT_RETRIES
+        )
+        self._backoff_base_seconds = backoff_base_seconds
+        self._backoff_max_seconds = backoff_max_seconds
+        self._max_rate_limit_wait_seconds = (
+            max_rate_limit_wait_seconds
+            if max_rate_limit_wait_seconds is not None
+            else settings.LLM_RATE_LIMIT_MAX_WAIT_SECONDS
+        )
+        self._max_structured_retries = max_structured_retries
+
+        self._budget = (
+            budget_tracker
+            if budget_tracker is not None
+            else TaskTokenBudget(settings.TASK_TOKEN_BUDGET)
+        )
+        if rate_limiter is not None:
+            self._rate_limiter = rate_limiter
+        else:
+            sliding = SlidingWindowRateLimiter(clock=self._clock, sleep=self._sleep)
+            self._rate_limiter = ProviderRateLimiter(
+                daily_quota_store,
+                sliding_limiter=sliding,
+            )
+
+        self._primary_config = ProviderRateConfig(
+            provider=settings.LLM_PRIMARY_PROVIDER,
+            model=settings.LLM_PRIMARY_MODEL,
+            rpm=settings.LLM_PRIMARY_RPM,
+            rpd=settings.LLM_PRIMARY_RPD,
+            tpm=settings.LLM_PRIMARY_TPM,
+        )
+        self._fallback_config = ProviderRateConfig(
+            provider=settings.LLM_FALLBACK_PROVIDER,
+            model=settings.LLM_FALLBACK_MODEL,
+            rpm=settings.LLM_FALLBACK_RPM,
+            rpd=settings.LLM_FALLBACK_RPD,
+            tpm=settings.LLM_FALLBACK_TPM,
+        )
+
+    @property
+    def budget(self) -> TaskTokenBudget:
+        return self._budget
+
+    def _compute_backoff_delay(self, attempt: int, retry_after: float | None) -> float:
+        cap = min(self._backoff_max_seconds, self._backoff_base_seconds * (2**attempt))
+        jittered = self._rand_fn(0.0, cap)
+        if retry_after is not None:
+            return max(jittered, retry_after)
+        return jittered
+
+    def _estimate_cost(
+        self,
+        *,
+        is_fallback: bool,
+        input_tokens: int,
+        output_tokens: int,
+    ) -> float | None:
+        if is_fallback:
+            in_price = self._settings.LLM_FALLBACK_INPUT_PRICE_PER_MILLION
+            out_price = self._settings.LLM_FALLBACK_OUTPUT_PRICE_PER_MILLION
+        else:
+            in_price = self._settings.LLM_PRIMARY_INPUT_PRICE_PER_MILLION
+            out_price = self._settings.LLM_PRIMARY_OUTPUT_PRICE_PER_MILLION
+
+        if in_price is None or out_price is None:
+            return None
+        cost = (input_tokens / 1_000_000.0) * in_price + (output_tokens / 1_000_000.0) * out_price
+        return round(cost, 8)
+
+    async def _invoke_with_timeout(
+        self,
+        provider: LLMProvider,
+        rate_config: ProviderRateConfig,
+        request: LLMRequest,
+    ) -> LLMResponse:
+        try:
+            return await asyncio.wait_for(
+                provider.generate(request),
+                timeout=self._settings.LLM_REQUEST_TIMEOUT_SECONDS,
+            )
+        except TimeoutError as exc:
+            raise TransientProviderError(
+                rate_config.provider,
+                rate_config.model,
+                f"Request timed out after {self._settings.LLM_REQUEST_TIMEOUT_SECONDS}s",
+                status_code=504,
+            ) from exc
+
+    async def _execute_provider(
+        self,
+        provider: LLMProvider,
+        rate_config: ProviderRateConfig,
+        request: LLMRequest,
+        stats: _CallStats,
+    ) -> LLMResponse:
+        """Run one provider with budget, rate limits, transient retries, and 1 schema retry."""
+        transient_attempts = 0
+        structured_attempts = 0
+
+        while True:
+            est_in, out_res = self._budget.check_available(
+                request,
+                provider=rate_config.provider,
+                model=rate_config.model,
+            )
+            window_entry = await self._rate_limiter.acquire(
+                rate_config,
+                estimated_tokens=est_in + out_res,
+                max_wait_seconds=self._max_rate_limit_wait_seconds,
+            )
+
+            try:
+                response = await self._invoke_with_timeout(provider, rate_config, request)
+            except StructuredOutputError as err:
+                if err.usage is not None:
+                    stats.input_tokens += err.usage.input_tokens
+                    stats.output_tokens += err.usage.output_tokens
+                    self._budget.record_usage(request.task_id, err.usage)
+                    self._rate_limiter.reconcile_tokens(window_entry, err.usage.total_tokens)
+                else:
+                    self._budget.record_usage(request.task_id, None, fallback_tokens=est_in)
+                    self._rate_limiter.reconcile_tokens(window_entry, est_in)
+
+                if structured_attempts < self._max_structured_retries:
+                    structured_attempts += 1
+                    stats.retries += 1
+                    continue
+                raise
+            except TransientProviderError as err:
+                self._rate_limiter.reconcile_tokens(window_entry, est_in)
+                if err.is_daily_quota or transient_attempts >= self._max_transient_retries:
+                    raise
+                delay = self._compute_backoff_delay(transient_attempts, err.retry_after)
+                if delay > self._max_rate_limit_wait_seconds:
+                    raise
+                if delay > 0.0:
+                    await self._sleep(delay)
+                transient_attempts += 1
+                stats.retries += 1
+                continue
+            except (PermanentProviderError, BudgetExceededError, RateLimitExceededError):
+                self._rate_limiter.reconcile_tokens(window_entry, 0)
+                raise
+
+            stats.input_tokens += response.usage.input_tokens
+            stats.output_tokens += response.usage.output_tokens
+            self._budget.record_usage(request.task_id, response.usage)
+            self._rate_limiter.reconcile_tokens(window_entry, response.usage.total_tokens)
+            return response
+
+    async def generate(self, request: LLMRequest) -> LLMResponse:
+        """Route a model request through budgets, rate limits, retries, and gated fallback."""
+        started_at = self._clock()
+        stats = _CallStats()
+        fallback_used = False
+        active_provider = self._primary_config.provider
+        active_model = self._primary_config.model
+        outcome = "ok"
+
+        try:
+            try:
+                return await self._execute_provider(
+                    self._primary,
+                    self._primary_config,
+                    request,
+                    stats,
+                )
+            except TransientProviderError:
+                if not self._settings.LLM_FALLBACK_ENABLED or self._fallback is None:
+                    raise
+
+                fallback_used = True
+                active_provider = self._fallback_config.provider
+                active_model = self._fallback_config.model
+                return await self._execute_provider(
+                    self._fallback,
+                    self._fallback_config,
+                    request,
+                    stats,
+                )
+        except Exception as exc:
+            outcome = type(exc).__name__
+            raise
+        finally:
+            latency_ms = round(max(0.0, (self._clock() - started_at) * 1000.0), 2)
+            estimated_cost = self._estimate_cost(
+                is_fallback=fallback_used,
+                input_tokens=stats.input_tokens,
+                output_tokens=stats.output_tokens,
+            )
+            _LOGGER.info(
+                "llm_usage",
+                task_id=request.task_id,
+                run_id=request.run_id,
+                node=request.node,
+                provider=active_provider,
+                model=active_model,
+                input_tokens=stats.input_tokens,
+                output_tokens=stats.output_tokens,
+                latency_ms=latency_ms,
+                retries=stats.retries,
+                estimated_cost=estimated_cost,
+                fallback_used=fallback_used,
+                outcome=outcome,
+            )

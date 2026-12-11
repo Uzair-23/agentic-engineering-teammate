@@ -1,0 +1,92 @@
+from __future__ import annotations
+
+import math
+
+from llm.base import LLMRequest, LLMUsage
+from llm.errors import BudgetExceededError
+
+
+def estimate_input_tokens(request: LLMRequest) -> int:
+    """Deterministically estimate input tokens from prompt character lengths."""
+    total_chars = len(request.system_message) + len(request.user_message)
+    return max(1, math.ceil(total_chars / 4))
+
+
+class TaskTokenBudget:
+    """Tracks cumulative token usage per task against TASK_TOKEN_BUDGET."""
+
+    def __init__(
+        self,
+        task_budget: int,
+        *,
+        default_max_output_tokens: int = 2048,
+    ) -> None:
+        if task_budget <= 0:
+            raise ValueError("task_budget must be positive")
+        if default_max_output_tokens <= 0:
+            raise ValueError("default_max_output_tokens must be positive")
+        self._task_budget = task_budget
+        self._default_max_output_tokens = default_max_output_tokens
+        self._used_by_task: dict[str, int] = {}
+
+    @property
+    def task_budget(self) -> int:
+        return self._task_budget
+
+    def used_tokens(self, task_id: str) -> int:
+        return self._used_by_task.get(task_id, 0)
+
+    def remaining_tokens(self, task_id: str) -> int:
+        return max(0, self._task_budget - self.used_tokens(task_id))
+
+    def estimate_request_tokens(self, request: LLMRequest) -> tuple[int, int]:
+        """Return (estimated_input_tokens, output_token_reservation)."""
+        estimated_input = estimate_input_tokens(request)
+        output_reservation = (
+            request.max_output_tokens
+            if request.max_output_tokens is not None
+            else self._default_max_output_tokens
+        )
+        return estimated_input, output_reservation
+
+    def check_available(
+        self,
+        request: LLMRequest,
+        *,
+        provider: str,
+        model: str,
+    ) -> tuple[int, int]:
+        """Validate remaining task budget before invoking a provider."""
+        estimated_input, output_reservation = self.estimate_request_tokens(request)
+        requested = estimated_input + output_reservation
+        used = self.used_tokens(request.task_id)
+        if used + requested > self._task_budget:
+            raise BudgetExceededError(
+                provider,
+                model,
+                task_id=request.task_id,
+                used_tokens=used,
+                requested_tokens=requested,
+                budget=self._task_budget,
+            )
+        return estimated_input, output_reservation
+
+    def record_usage(
+        self,
+        task_id: str,
+        usage: LLMUsage | None,
+        *,
+        fallback_tokens: int = 0,
+    ) -> int:
+        """Record actual tokens consumed by an attempt and return updated task total."""
+        if usage is not None:
+            actual = (
+                usage.total_tokens
+                if usage.total_tokens > 0
+                else (usage.input_tokens + usage.output_tokens)
+            )
+        else:
+            actual = max(0, fallback_tokens)
+        updated = self.used_tokens(task_id) + actual
+        self._used_by_task[task_id] = updated
+        return updated

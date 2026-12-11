@@ -5,6 +5,7 @@ from typing import Annotated, Any, Literal
 from pydantic import (
     BeforeValidator,
     Field,
+    RedisDsn,
     SecretStr,
     ValidationError,
     model_validator,
@@ -35,7 +36,15 @@ def _normalize_upper(value: Any) -> Any:
     return value
 
 
+def _empty_to_none(value: Any) -> Any:
+    if isinstance(value, str) and not value.strip():
+        return None
+    return value
+
+
 NonEmptyStr = Annotated[str, BeforeValidator(_strip_str), Field(min_length=1)]
+NonNegativeFloat = Annotated[float, Field(ge=0.0)]
+OptionalPrice = Annotated[NonNegativeFloat | None, BeforeValidator(_empty_to_none)]
 
 
 class ConfigurationError(RuntimeError):
@@ -69,7 +78,15 @@ class WorkerSettings(BaseSettings):
 
     TASK_TOKEN_BUDGET: int = Field(gt=0)
     LLM_REQUEST_TIMEOUT_SECONDS: float = Field(gt=0.0)
+    LLM_RATE_LIMIT_MAX_WAIT_SECONDS: float = Field(default=65.0, ge=0.0)
+    LLM_MAX_TRANSIENT_RETRIES: int = Field(default=2, ge=0)
 
+    LLM_PRIMARY_INPUT_PRICE_PER_MILLION: OptionalPrice = None
+    LLM_PRIMARY_OUTPUT_PRICE_PER_MILLION: OptionalPrice = None
+    LLM_FALLBACK_INPUT_PRICE_PER_MILLION: OptionalPrice = None
+    LLM_FALLBACK_OUTPUT_PRICE_PER_MILLION: OptionalPrice = None
+
+    REDIS_URL: Annotated[RedisDsn | None, BeforeValidator(_empty_to_none)] = None
     ENVIRONMENT: Annotated[Environment, BeforeValidator(_normalize_lower)] = "development"
     LOG_LEVEL: Annotated[LogLevel, BeforeValidator(_normalize_upper)] = "INFO"
 

@@ -7,7 +7,9 @@ dependencies = [
     "google-genai>=1.0.0,<2.0.0",
     "pydantic>=2.10.0,<3.0.0",
     "pydantic-settings>=2.6.0,<3.0.0",
+    "redis>=5.2.0,<6.0.0",
     "structlog>=24.4.0,<26.0.0",
+    "tzdata>=2024.1",
 ]
 
 [dependency-groups]

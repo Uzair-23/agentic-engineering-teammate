@@ -1,12 +1,16 @@
 from __future__ import annotations
 
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
+
+if TYPE_CHECKING:
+    from llm.base import LLMUsage
 
 PermanentErrorCategory = Literal["auth", "invalid_request", "unsupported_model", "other"]
+RateLimitKind = Literal["rpd_exhausted", "rpm_window", "tpm_window"]
 
 
 class LLMProviderError(RuntimeError):
-    """Base error raised by LLM provider adapters."""
+    """Base error raised by LLM provider adapters and the router."""
 
     def __init__(self, provider: str, model: str, detail: str) -> None:
         self.provider = provider
@@ -61,6 +65,54 @@ class StructuredOutputError(LLMProviderError):
         detail: str,
         *,
         raw_length: int = 0,
+        usage: LLMUsage | None = None,
     ) -> None:
         self.raw_length = raw_length
+        self.usage = usage
+        super().__init__(provider, model, detail)
+
+
+class BudgetExceededError(LLMProviderError):
+    """Raised when a task's token budget would be exceeded."""
+
+    def __init__(
+        self,
+        provider: str,
+        model: str,
+        *,
+        task_id: str,
+        used_tokens: int,
+        requested_tokens: int,
+        budget: int,
+    ) -> None:
+        self.task_id = task_id
+        self.used_tokens = used_tokens
+        self.requested_tokens = requested_tokens
+        self.budget = budget
+        super().__init__(
+            provider,
+            model,
+            (
+                f"Task '{task_id}' token budget exceeded: "
+                f"used={used_tokens} + requested={requested_tokens} > budget={budget}"
+            ),
+        )
+
+
+class RateLimitExceededError(LLMProviderError):
+    """Raised when RPD is exhausted or an RPM/TPM wait exceeds the configured ceiling."""
+
+    def __init__(
+        self,
+        provider: str,
+        model: str,
+        detail: str,
+        *,
+        limit_kind: RateLimitKind,
+        limit: int,
+        wait_seconds: float | None = None,
+    ) -> None:
+        self.limit_kind = limit_kind
+        self.limit = limit
+        self.wait_seconds = wait_seconds
         super().__init__(provider, model, detail)
