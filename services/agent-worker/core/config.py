@@ -1,0 +1,107 @@
+from __future__ import annotations
+
+from typing import Annotated, Any, Literal
+
+from pydantic import (
+    BeforeValidator,
+    Field,
+    SecretStr,
+    ValidationError,
+    model_validator,
+)
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+Environment = Literal["development", "test", "staging", "production"]
+LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
+PrimaryProvider = Literal["gemini"]
+FallbackProvider = Literal["groq"]
+
+
+def _strip_str(value: Any) -> Any:
+    if isinstance(value, str):
+        return value.strip()
+    return value
+
+
+def _normalize_lower(value: Any) -> Any:
+    if isinstance(value, str):
+        return value.strip().lower()
+    return value
+
+
+def _normalize_upper(value: Any) -> Any:
+    if isinstance(value, str):
+        return value.strip().upper()
+    return value
+
+
+NonEmptyStr = Annotated[str, BeforeValidator(_strip_str), Field(min_length=1)]
+
+
+class ConfigurationError(RuntimeError):
+    """Raised when required agent-worker settings are missing or invalid."""
+
+
+class WorkerSettings(BaseSettings):
+    """Validated runtime configuration for the agent-worker service."""
+
+    model_config = SettingsConfigDict(
+        case_sensitive=True,
+        extra="ignore",
+    )
+
+    GEMINI_API_KEY: SecretStr
+    GROQ_API_KEY: SecretStr | None = None
+
+    LLM_PRIMARY_PROVIDER: Annotated[PrimaryProvider, BeforeValidator(_normalize_lower)]
+    LLM_PRIMARY_MODEL: NonEmptyStr
+    LLM_PRIMARY_RPM: int = Field(gt=0)
+    LLM_PRIMARY_RPD: int = Field(gt=0)
+    LLM_PRIMARY_TPM: int = Field(gt=0)
+
+    LLM_FALLBACK_PROVIDER: Annotated[FallbackProvider, BeforeValidator(_normalize_lower)]
+    LLM_FALLBACK_MODEL: NonEmptyStr
+    LLM_FALLBACK_ENABLED: bool = False
+    LLM_FALLBACK_RPM: int = Field(gt=0)
+    LLM_FALLBACK_RPD: int = Field(gt=0)
+    LLM_FALLBACK_TPM: int = Field(gt=0)
+    LLM_FALLBACK_TPD: int = Field(gt=0)
+
+    TASK_TOKEN_BUDGET: int = Field(gt=0)
+    LLM_REQUEST_TIMEOUT_SECONDS: float = Field(gt=0.0)
+
+    ENVIRONMENT: Annotated[Environment, BeforeValidator(_normalize_lower)] = "development"
+    LOG_LEVEL: Annotated[LogLevel, BeforeValidator(_normalize_upper)] = "INFO"
+
+    @model_validator(mode="after")
+    def _validate_provider_keys(self) -> WorkerSettings:
+        if not self.GEMINI_API_KEY.get_secret_value().strip():
+            raise ValueError("GEMINI_API_KEY must not be empty")
+        if self.LLM_FALLBACK_ENABLED and self.LLM_FALLBACK_PROVIDER == "groq":
+            groq_key = (
+                self.GROQ_API_KEY.get_secret_value().strip()
+                if self.GROQ_API_KEY is not None
+                else ""
+            )
+            if not groq_key:
+                raise ValueError(
+                    "GROQ_API_KEY must be set when LLM_FALLBACK_ENABLED is true",
+                )
+        return self
+
+
+def format_settings_error(exc: ValidationError) -> str:
+    """Format Pydantic validation errors without exposing secret input values."""
+    details: list[str] = []
+    for err in exc.errors():
+        loc = ".".join(str(part) for part in err["loc"]) or "settings"
+        details.append(f"- {loc}: {err['msg']}")
+    return "Invalid or missing agent-worker configuration:\n" + "\n".join(details)
+
+
+def load_worker_settings() -> WorkerSettings:
+    """Load and validate worker settings, failing fast with a clear error."""
+    try:
+        return WorkerSettings()
+    except ValidationError as exc:
+        raise ConfigurationError(format_settings_error(exc)) from exc
