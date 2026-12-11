@@ -1,0 +1,369 @@
+from __future__ import annotations
+
+import uuid
+from datetime import datetime
+from typing import Any
+
+from sqlalchemy import (
+    BigInteger,
+    DateTime,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    func,
+    text,
+)
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import UUID as PG_UUID
+from sqlalchemy.orm import Mapped, mapped_column, relationship, validates
+
+from app.db.base import Base
+from app.models.enums import TASK_STATUS_ENUM, TaskStatus
+
+
+class CreatedAtMixin:
+    """Append-only creation timestamp."""
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+    )
+
+
+class TimestampMixin(CreatedAtMixin):
+    """Creation and update timestamps."""
+
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
+        nullable=False,
+    )
+
+
+class User(TimestampMixin, Base):
+    """Registered developer identity."""
+
+    __tablename__ = "users"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+    )
+    email: Mapped[str] = mapped_column(
+        String(320),
+        unique=True,
+        index=True,
+        nullable=False,
+    )
+
+    installations: Mapped[list[GitHubInstallation]] = relationship(
+        back_populates="user",
+        cascade="all, delete-orphan",
+    )
+    created_tasks: Mapped[list[Task]] = relationship(
+        back_populates="creator",
+    )
+
+
+class GitHubInstallation(TimestampMixin, Base):
+    """Connected GitHub App installation metadata (no plaintext tokens stored)."""
+
+    __tablename__ = "github_installations"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    installation_id: Mapped[int] = mapped_column(
+        BigInteger,
+        unique=True,
+        nullable=False,
+    )
+    permissions: Mapped[dict[str, Any]] = mapped_column(
+        JSONB,
+        default=dict,
+        server_default=text("'{}'::jsonb"),
+        nullable=False,
+    )
+
+    user: Mapped[User] = relationship(back_populates="installations")
+    repositories: Mapped[list[Repository]] = relationship(
+        back_populates="installation",
+        cascade="all, delete-orphan",
+    )
+
+
+class Repository(TimestampMixin, Base):
+    """Target GitHub repository linked to an installation."""
+
+    __tablename__ = "repositories"
+    __table_args__ = (
+        UniqueConstraint(
+            "installation_id",
+            "owner",
+            "name",
+            name="uq_repositories_installation_owner_name",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+    )
+    installation_id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("github_installations.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    owner: Mapped[str] = mapped_column(String(255), nullable=False)
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+
+    installation: Mapped[GitHubInstallation] = relationship(back_populates="repositories")
+    tasks: Mapped[list[Task]] = relationship(
+        back_populates="repository",
+        cascade="all, delete-orphan",
+    )
+
+
+class Task(TimestampMixin, Base):
+    """Durable engineering task for a single GitHub issue."""
+
+    __tablename__ = "tasks"
+    __table_args__ = (
+        UniqueConstraint(
+            "created_by",
+            "idempotency_key",
+            name="uq_tasks_created_by_idempotency_key",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+    )
+    repository_id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("repositories.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    issue_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[TaskStatus] = mapped_column(
+        TASK_STATUS_ENUM,
+        default=TaskStatus.CREATED,
+        server_default=TaskStatus.CREATED.value,
+        index=True,
+        nullable=False,
+    )
+    current_stage: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    failure_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_by: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="RESTRICT"),
+        index=True,
+        nullable=False,
+    )
+    idempotency_key: Mapped[str] = mapped_column(String(255), nullable=False)
+
+    repository: Mapped[Repository] = relationship(back_populates="tasks")
+    creator: Mapped[User] = relationship(back_populates="created_tasks")
+    runs: Mapped[list[TaskRun]] = relationship(
+        back_populates="task",
+        cascade="all, delete-orphan",
+    )
+
+    @validates("status")
+    def _validate_status(self, _key: str, value: TaskStatus | str) -> TaskStatus:
+        return TaskStatus(value)
+
+
+class TaskRun(TimestampMixin, Base):
+    """Individual execution attempt of a task."""
+
+    __tablename__ = "task_runs"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+    )
+    task_id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("tasks.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    status: Mapped[TaskStatus] = mapped_column(
+        TASK_STATUS_ENUM,
+        default=TaskStatus.CREATED,
+        server_default=TaskStatus.CREATED.value,
+        nullable=False,
+    )
+    started_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    completed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+
+    task: Mapped[Task] = relationship(back_populates="runs")
+    events: Mapped[list[AgentEvent]] = relationship(
+        back_populates="run",
+        cascade="all, delete-orphan",
+    )
+    approvals: Mapped[list[Approval]] = relationship(
+        back_populates="run",
+        cascade="all, delete-orphan",
+    )
+    artifacts: Mapped[list[Artifact]] = relationship(
+        back_populates="run",
+        cascade="all, delete-orphan",
+    )
+    tool_executions: Mapped[list[ToolExecution]] = relationship(
+        back_populates="run",
+        cascade="all, delete-orphan",
+    )
+
+    @validates("status")
+    def _validate_status(self, _key: str, value: TaskStatus | str) -> TaskStatus:
+        return TaskStatus(value)
+
+
+class AgentEvent(CreatedAtMixin, Base):
+    """Durable timeline event emitted during a task run."""
+
+    __tablename__ = "agent_events"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+    )
+    run_id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("task_runs.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    agent: Mapped[str] = mapped_column(String(100), nullable=False)
+    event_type: Mapped[str] = mapped_column(String(100), index=True, nullable=False)
+    payload: Mapped[dict[str, Any]] = mapped_column(
+        JSONB,
+        default=dict,
+        server_default=text("'{}'::jsonb"),
+        nullable=False,
+    )
+
+    run: Mapped[TaskRun] = relationship(back_populates="events")
+
+
+class Approval(TimestampMixin, Base):
+    """Human approval gate record (plan approval or final PR authorization)."""
+
+    __tablename__ = "approvals"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+    )
+    run_id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("task_runs.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    approval_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(32),
+        default="pending",
+        server_default=text("'pending'"),
+        nullable=False,
+    )
+    decided_by: Mapped[uuid.UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    decided_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+
+    run: Mapped[TaskRun] = relationship(back_populates="approvals")
+    decider: Mapped[User | None] = relationship()
+
+
+class Artifact(CreatedAtMixin, Base):
+    """Reference to an offloaded log, diff, investigation, or plan artifact."""
+
+    __tablename__ = "artifacts"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+    )
+    run_id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("task_runs.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    artifact_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    storage_key: Mapped[str] = mapped_column(String(512), nullable=False)
+    artifact_metadata: Mapped[dict[str, Any]] = mapped_column(
+        "metadata",
+        JSONB,
+        default=dict,
+        server_default=text("'{}'::jsonb"),
+        nullable=False,
+    )
+
+    run: Mapped[TaskRun] = relationship(back_populates="artifacts")
+
+
+class ToolExecution(CreatedAtMixin, Base):
+    """Audit record for a bounded tool invocation during a run."""
+
+    __tablename__ = "tool_executions"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+    )
+    run_id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("task_runs.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    tool_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    input_summary: Mapped[dict[str, Any]] = mapped_column(
+        JSONB,
+        default=dict,
+        server_default=text("'{}'::jsonb"),
+        nullable=False,
+    )
+    status: Mapped[str] = mapped_column(String(32), nullable=False)
+    duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+    run: Mapped[TaskRun] = relationship(back_populates="tool_executions")

@@ -12,7 +12,7 @@ def _make_settings() -> Settings:
     return Settings(
         ENVIRONMENT="test",
         LOG_LEVEL="INFO",
-        DATABASE_URL=PostgresDsn("postgresql+psycopg://appuser:pass@localhost:5432/teammate_test"),
+        DATABASE_URL=PostgresDsn("postgresql+asyncpg://appuser:pass@localhost:5432/teammate_test"),
         REDIS_URL=RedisDsn("redis://localhost:6379/1"),
         CORS_ORIGINS=["http://localhost:3000"],
         DEV_USER_EMAIL="dev-user@example.com",
