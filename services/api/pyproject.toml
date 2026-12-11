@@ -39,7 +39,7 @@ python_version = "3.12"
 strict = true
 plugins = ["pydantic.mypy"]
 mypy_path = "."
-files = ["app", "tests"]
+files = ["app", "scripts", "tests"]
 
 [tool.pydantic-mypy]
 init_forbid_extra = true
