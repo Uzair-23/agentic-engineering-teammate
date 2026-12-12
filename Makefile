@@ -13,10 +13,10 @@ logs:
 	docker compose logs -f
 
 migrate:
-	cd services/api && uv run alembic upgrade head
+	docker compose run --rm api alembic upgrade head
 
 seed:
-	cd services/api && uv run python -m scripts.seed_dev_data
+	docker compose run --rm api python -m scripts.seed_dev_data
 
 lint-api:
 	cd services/api && uv run ruff check .
