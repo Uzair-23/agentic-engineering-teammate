@@ -20,7 +20,11 @@ async def list_repositories(
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> PaginatedResponse[RepositoryRead]:
     """List repositories linked to the current user's GitHub installations."""
-    base_filter = GitHubInstallation.user_id == current_user.id
+    base_filter = (
+        (GitHubInstallation.user_id == current_user.id)
+        & GitHubInstallation.deleted_at.is_(None)
+        & Repository.is_active.is_(True)
+    )
 
     total_stmt = (
         select(func.count())

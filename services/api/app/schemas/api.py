@@ -36,10 +36,35 @@ class RepositoryRead(BaseModel):
 
     id: UUID
     installation_id: UUID
+    github_repo_id: int
     owner: str
     name: str
+    default_branch: str
+    language: str | None
+    is_private: bool
+    size_kb: int
+    archived: bool
+    is_active: bool
+    synced_at: datetime | None
     created_at: datetime
     updated_at: datetime
+
+
+class GitHubInstallUrlResponse(BaseModel):
+    """Signed GitHub App installation URL response."""
+
+    install_url: str
+    expires_in_seconds: int
+
+
+class GitHubSyncResponse(BaseModel):
+    """Summary returned after manually syncing an installation's repositories."""
+
+    installation_id: UUID
+    github_installation_id: int
+    synced_count: int
+    deactivated_count: int
+    synced_at: datetime
 
 
 class TaskCreate(BaseModel):

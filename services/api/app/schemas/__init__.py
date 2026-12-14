@@ -2,6 +2,8 @@
 
 from app.schemas.api import (
     EventRead,
+    GitHubInstallUrlResponse,
+    GitHubSyncResponse,
     PaginatedResponse,
     RepositoryRead,
     TaskCreate,
@@ -11,6 +13,8 @@ from app.schemas.api import (
 
 __all__ = [
     "EventRead",
+    "GitHubInstallUrlResponse",
+    "GitHubSyncResponse",
     "PaginatedResponse",
     "RepositoryRead",
     "TaskCreate",

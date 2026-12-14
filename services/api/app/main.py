@@ -5,6 +5,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from github_client import GitHubClient, GitHubClientConfig
 from redis.asyncio import Redis
 
 from app.api.health import router as health_router
@@ -13,6 +14,20 @@ from app.core.config import Settings, load_settings
 from app.core.logging import configure_logging
 from app.core.middleware import RequestIdMiddleware
 from app.db.session import create_async_engine_from_settings, create_session_factory
+
+
+def _build_github_client(settings: Settings) -> GitHubClient | None:
+    if not settings.GITHUB_INTEGRATION_ENABLED:
+        return None
+    assert settings.GITHUB_APP_ID is not None
+    assert settings.GITHUB_APP_PRIVATE_KEY_PATH is not None
+    return GitHubClient(
+        GitHubClientConfig(
+            app_id=settings.GITHUB_APP_ID,
+            private_key_path=settings.GITHUB_APP_PRIVATE_KEY_PATH,
+            api_base_url=settings.GITHUB_API_BASE_URL,
+        )
+    )
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -27,12 +42,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         socket_connect_timeout=2.0,
         socket_timeout=2.0,
     )
+    github_client = _build_github_client(resolved_settings)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         try:
             yield
         finally:
+            if github_client is not None:
+                await github_client.aclose()
             await redis_client.aclose()
             await engine.dispose()
 
@@ -45,6 +63,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.db_engine = engine
     app.state.db_session_factory = session_factory
     app.state.redis_client = redis_client
+    app.state.github_client = github_client
 
     app.add_middleware(
         CORSMiddleware,
