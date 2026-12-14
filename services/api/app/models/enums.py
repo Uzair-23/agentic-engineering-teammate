@@ -30,3 +30,22 @@ TASK_STATUS_ENUM = SAEnum(
     create_constraint=True,
     validate_strings=True,
 )
+
+
+class WebhookDeliveryStatus(StrEnum):
+    """Processing states for received GitHub webhook deliveries."""
+
+    RECEIVED = "received"
+    PROCESSED = "processed"
+    IGNORED = "ignored"
+    FAILED = "failed"
+
+
+WEBHOOK_DELIVERY_STATUS_ENUM = SAEnum(
+    WebhookDeliveryStatus,
+    name="webhook_delivery_status",
+    values_callable=lambda enum_cls: [member.value for member in enum_cls],
+    native_enum=True,
+    create_constraint=True,
+    validate_strings=True,
+)

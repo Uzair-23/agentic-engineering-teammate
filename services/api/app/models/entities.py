@@ -6,6 +6,7 @@ from typing import Any
 
 from sqlalchemy import (
     BigInteger,
+    Boolean,
     DateTime,
     ForeignKey,
     Integer,
@@ -20,7 +21,12 @@ from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship, validates
 
 from app.db.base import Base
-from app.models.enums import TASK_STATUS_ENUM, TaskStatus
+from app.models.enums import (
+    TASK_STATUS_ENUM,
+    WEBHOOK_DELIVERY_STATUS_ENUM,
+    TaskStatus,
+    WebhookDeliveryStatus,
+)
 
 
 class CreatedAtMixin:
@@ -91,11 +97,21 @@ class GitHubInstallation(TimestampMixin, Base):
         unique=True,
         nullable=False,
     )
+    account_login: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    account_type: Mapped[str | None] = mapped_column(String(64), nullable=True)
     permissions: Mapped[dict[str, Any]] = mapped_column(
         JSONB,
         default=dict,
         server_default=text("'{}'::jsonb"),
         nullable=False,
+    )
+    suspended_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    deleted_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
     )
 
     user: Mapped[User] = relationship(back_populates="installations")
@@ -116,6 +132,11 @@ class Repository(TimestampMixin, Base):
             "name",
             name="uq_repositories_installation_owner_name",
         ),
+        UniqueConstraint(
+            "installation_id",
+            "github_repo_id",
+            name="uq_repositories_installation_github_repo_id",
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -129,8 +150,44 @@ class Repository(TimestampMixin, Base):
         index=True,
         nullable=False,
     )
+    github_repo_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     owner: Mapped[str] = mapped_column(String(255), nullable=False)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
+    default_branch: Mapped[str] = mapped_column(
+        String(255),
+        default="main",
+        server_default=text("'main'"),
+        nullable=False,
+    )
+    language: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    is_private: Mapped[bool] = mapped_column(
+        Boolean,
+        default=False,
+        server_default=text("false"),
+        nullable=False,
+    )
+    size_kb: Mapped[int] = mapped_column(
+        Integer,
+        default=0,
+        server_default=text("0"),
+        nullable=False,
+    )
+    archived: Mapped[bool] = mapped_column(
+        Boolean,
+        default=False,
+        server_default=text("false"),
+        nullable=False,
+    )
+    is_active: Mapped[bool] = mapped_column(
+        Boolean,
+        default=True,
+        server_default=text("true"),
+        nullable=False,
+    )
+    synced_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
 
     installation: Mapped[GitHubInstallation] = relationship(back_populates="repositories")
     tasks: Mapped[list[Task]] = relationship(
@@ -163,6 +220,8 @@ class Task(TimestampMixin, Base):
         nullable=False,
     )
     issue_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    issue_title: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    issue_url: Mapped[str | None] = mapped_column(String(1024), nullable=True)
     status: Mapped[TaskStatus] = mapped_column(
         TASK_STATUS_ENUM,
         default=TaskStatus.CREATED,
@@ -367,3 +426,52 @@ class ToolExecution(CreatedAtMixin, Base):
     duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
     run: Mapped[TaskRun] = relationship(back_populates="tool_executions")
+
+
+class WebhookDelivery(Base):
+    """Idempotent audit log of received GitHub webhook deliveries."""
+
+    __tablename__ = "webhook_deliveries"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+    )
+    delivery_id: Mapped[str] = mapped_column(
+        String(255),
+        unique=True,
+        nullable=False,
+    )
+    event: Mapped[str] = mapped_column(String(100), index=True, nullable=False)
+    action: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    installation_id: Mapped[int | None] = mapped_column(
+        BigInteger,
+        index=True,
+        nullable=True,
+    )
+    received_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+    )
+    processed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    status: Mapped[WebhookDeliveryStatus] = mapped_column(
+        WEBHOOK_DELIVERY_STATUS_ENUM,
+        default=WebhookDeliveryStatus.RECEIVED,
+        server_default=WebhookDeliveryStatus.RECEIVED.value,
+        index=True,
+        nullable=False,
+    )
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    @validates("status")
+    def _validate_status(
+        self,
+        _key: str,
+        value: WebhookDeliveryStatus | str,
+    ) -> WebhookDeliveryStatus:
+        return WebhookDeliveryStatus(value)

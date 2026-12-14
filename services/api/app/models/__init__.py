@@ -10,8 +10,14 @@ from app.models.entities import (
     TaskRun,
     ToolExecution,
     User,
+    WebhookDelivery,
 )
-from app.models.enums import TASK_STATUS_ENUM, TaskStatus
+from app.models.enums import (
+    TASK_STATUS_ENUM,
+    WEBHOOK_DELIVERY_STATUS_ENUM,
+    TaskStatus,
+    WebhookDeliveryStatus,
+)
 
 __all__ = [
     "AgentEvent",
@@ -25,4 +31,7 @@ __all__ = [
     "TaskStatus",
     "ToolExecution",
     "User",
+    "WEBHOOK_DELIVERY_STATUS_ENUM",
+    "WebhookDelivery",
+    "WebhookDeliveryStatus",
 ]

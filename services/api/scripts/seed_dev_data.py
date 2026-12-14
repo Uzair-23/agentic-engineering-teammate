@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from uuid import UUID
 
 from sqlalchemy import select
@@ -13,6 +14,9 @@ from app.models import GitHubInstallation, Repository, User
 
 # PHASE 1 DEV PLACEHOLDER CONSTANTS: used only for local development seeding.
 DEV_INSTALLATION_ID = 1
+DEV_ACCOUNT_LOGIN = "dev-example-org"
+DEV_ACCOUNT_TYPE = "Organization"
+DEV_GITHUB_REPO_ID = 1001
 DEV_REPO_OWNER = "dev-example-org"
 DEV_REPO_NAME = "dev-sample-repo"
 
@@ -52,10 +56,15 @@ async def seed_dev_data(
         installation = GitHubInstallation(
             user_id=user.id,
             installation_id=dev_installation_id,
+            account_login=DEV_ACCOUNT_LOGIN,
+            account_type=DEV_ACCOUNT_TYPE,
             permissions={"issues": "read", "metadata": "read", "dev_placeholder": True},
         )
         session.add(installation)
         await session.flush()
+    elif installation.account_login is None:
+        installation.account_login = DEV_ACCOUNT_LOGIN
+        installation.account_type = DEV_ACCOUNT_TYPE
 
     repository = (
         await session.execute(
@@ -69,11 +78,23 @@ async def seed_dev_data(
     if repository is None:
         repository = Repository(
             installation_id=installation.id,
+            github_repo_id=DEV_GITHUB_REPO_ID,
             owner=DEV_REPO_OWNER,
             name=DEV_REPO_NAME,
+            default_branch="main",
+            language="Python",
+            is_private=False,
+            size_kb=128,
+            archived=False,
+            is_active=True,
+            synced_at=datetime.now(UTC),
         )
         session.add(repository)
         await session.flush()
+    elif repository.github_repo_id < 0:
+        repository.github_repo_id = DEV_GITHUB_REPO_ID
+        repository.language = repository.language or "Python"
+        repository.synced_at = repository.synced_at or datetime.now(UTC)
 
     await session.commit()
     return SeedResult(

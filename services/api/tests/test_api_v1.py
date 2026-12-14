@@ -104,6 +104,7 @@ async def _seed_user_repo(
     for index in range(repo_count):
         repo = Repository(
             installation_id=installation.id,
+            github_repo_id=int.from_bytes(uuid.uuid4().bytes[:6], "big"),
             owner="org",
             name=f"repo-{index}-{uuid.uuid4().hex[:6]}",
         )

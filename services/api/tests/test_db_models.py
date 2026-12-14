@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import uuid
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime
 from typing import Annotated
 
 import httpx
@@ -28,6 +29,8 @@ from app.models import (
     TaskStatus,
     ToolExecution,
     User,
+    WebhookDelivery,
+    WebhookDeliveryStatus,
 )
 
 EXPECTED_TASK_STATUSES = {
@@ -99,6 +102,7 @@ async def _seed_user_and_repo(
 
     repo = Repository(
         installation_id=installation.id,
+        github_repo_id=int.from_bytes(uuid.uuid4().bytes[:6], "big"),
         owner="example-org",
         name=f"repo-{suffix}",
     )
@@ -269,3 +273,200 @@ async def test_get_db_session_dependency_executes_query() -> None:
         assert response.json() == {"ok": 1}
     finally:
         await app.state.db_engine.dispose()
+
+
+def test_no_token_or_secret_columns_on_github_tables() -> None:
+    forbidden_substrings = ("token", "secret", "private_key", "password")
+    for model in (GitHubInstallation, Repository, WebhookDelivery, Task):
+        for col in model.__table__.columns:
+            lowered = col.name.lower()
+            assert not any(part in lowered for part in forbidden_substrings), (
+                f"Unexpected secret/token column {col.name!r} on {model.__tablename__!r}"
+            )
+
+
+@pytest.mark.asyncio
+async def test_installation_unique_constraint_and_nullable_lifecycle_fields(
+    db_session: AsyncSession,
+) -> None:
+    user = User(email=f"inst-{uuid.uuid4().hex[:8]}@example.com")
+    db_session.add(user)
+    await db_session.flush()
+
+    shared_gh_inst_id = int.from_bytes(uuid.uuid4().bytes[:6], "big")
+    now = datetime.now(UTC)
+    first = GitHubInstallation(
+        user_id=user.id,
+        installation_id=shared_gh_inst_id,
+        account_login="acme-org",
+        account_type="Organization",
+        permissions={"issues": "read", "contents": "read"},
+        suspended_at=now,
+        deleted_at=None,
+    )
+    db_session.add(first)
+    await db_session.flush()
+
+    assert first.account_login == "acme-org"
+    assert first.account_type == "Organization"
+    assert first.suspended_at is not None
+    assert first.deleted_at is None
+
+    duplicate = GitHubInstallation(
+        user_id=user.id,
+        installation_id=shared_gh_inst_id,
+        permissions={"issues": "read"},
+    )
+    db_session.add(duplicate)
+    with pytest.raises(IntegrityError) as exc_info:
+        await db_session.flush()
+
+    assert "uq_github_installations_installation_id" in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+async def test_repository_metadata_and_unique_installation_github_repo_id(
+    db_session: AsyncSession,
+) -> None:
+    _user_a, inst_a, _repo_a = await _seed_user_and_repo(db_session, email_prefix="repo-a")
+    _user_b, inst_b, _repo_b = await _seed_user_and_repo(db_session, email_prefix="repo-b")
+
+    shared_repo_id = int.from_bytes(uuid.uuid4().bytes[:6], "big")
+    repo_one = Repository(
+        installation_id=inst_a.id,
+        github_repo_id=shared_repo_id,
+        owner="acme",
+        name=f"svc-a-{uuid.uuid4().hex[:6]}",
+        language="Python",
+        is_private=True,
+        size_kb=2048,
+        archived=False,
+        is_active=False,
+        synced_at=datetime.now(UTC),
+    )
+    db_session.add(repo_one)
+    await db_session.flush()
+
+    assert repo_one.default_branch == "main"
+    assert repo_one.is_private is True
+    assert repo_one.size_kb == 2048
+    assert repo_one.archived is False
+    assert repo_one.is_active is False
+    assert repo_one.synced_at is not None
+
+    # Same github_repo_id under a different installation is permitted.
+    other_inst_repo = Repository(
+        installation_id=inst_b.id,
+        github_repo_id=shared_repo_id,
+        owner="acme",
+        name=f"svc-b-{uuid.uuid4().hex[:6]}",
+    )
+    db_session.add(other_inst_repo)
+    await db_session.flush()
+
+    # Same (installation_id, github_repo_id) violates the unique constraint even with new name.
+    duplicate_repo_id = Repository(
+        installation_id=inst_a.id,
+        github_repo_id=shared_repo_id,
+        owner="acme",
+        name=f"renamed-{uuid.uuid4().hex[:6]}",
+    )
+    db_session.add(duplicate_repo_id)
+    with pytest.raises(IntegrityError) as exc_info:
+        await db_session.flush()
+
+    assert "uq_repositories_installation_github_repo_id" in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+async def test_webhook_delivery_constraints_and_status_enum(
+    db_session: AsyncSession,
+) -> None:
+    delivery_key = f"deliv-{uuid.uuid4().hex}"
+    delivery = WebhookDelivery(
+        delivery_id=delivery_key,
+        event="issues",
+        action="opened",
+        installation_id=98765,
+        status=WebhookDeliveryStatus.RECEIVED,
+    )
+    db_session.add(delivery)
+    await db_session.flush()
+
+    assert delivery.received_at is not None
+    assert delivery.processed_at is None
+    assert delivery.status == WebhookDeliveryStatus.RECEIVED
+    assert delivery.error is None
+
+    # Duplicate delivery_id violates uniqueness.
+    duplicate = WebhookDelivery(
+        delivery_id=delivery_key,
+        event="issues",
+        action="opened",
+        installation_id=None,
+        status=WebhookDeliveryStatus.IGNORED,
+    )
+    with pytest.raises(IntegrityError) as exc_info:
+        async with db_session.begin_nested():
+            db_session.add(duplicate)
+            await db_session.flush()
+    assert "uq_webhook_deliveries_delivery_id" in str(exc_info.value)
+
+    # Invalid status rejected at ORM and SQL enum levels.
+    with pytest.raises((LookupError, ValueError)):
+        WebhookDelivery(
+            delivery_id=f"bad-{uuid.uuid4().hex}",
+            event="issues",
+            status="unknown_status",
+        )
+
+    with pytest.raises(DBAPIError):
+        await db_session.execute(
+            text(
+                """
+                INSERT INTO webhook_deliveries (id, delivery_id, event, status)
+                VALUES (:id, :delivery_id, :event, :status)
+                """
+            ),
+            {
+                "id": uuid.uuid4(),
+                "delivery_id": f"raw-bad-{uuid.uuid4().hex}",
+                "event": "issues",
+                "status": "unknown_status",
+            },
+        )
+
+
+@pytest.mark.asyncio
+async def test_task_issue_metadata_and_issue_snapshot_artifact(
+    db_session: AsyncSession,
+) -> None:
+    user, _installation, repo = await _seed_user_and_repo(db_session, email_prefix="task-issue")
+
+    task = Task(
+        repository_id=repo.id,
+        issue_number=99,
+        issue_title="Handle empty payload gracefully",
+        issue_url="https://github.com/example-org/repo/issues/99",
+        created_by=user.id,
+        idempotency_key=f"issue-99-{uuid.uuid4().hex}",
+    )
+    db_session.add(task)
+    await db_session.flush()
+
+    run = TaskRun(task_id=task.id, status=TaskStatus.CREATED)
+    db_session.add(run)
+    await db_session.flush()
+
+    snapshot = Artifact(
+        run_id=run.id,
+        artifact_type="issue_snapshot",
+        storage_key=f"runs/{run.id}/issue_snapshot.json",
+        artifact_metadata={"issue_number": 99},
+    )
+    db_session.add(snapshot)
+    await db_session.flush()
+
+    assert task.issue_title == "Handle empty payload gracefully"
+    assert task.issue_url == "https://github.com/example-org/repo/issues/99"
+    assert snapshot.artifact_type == "issue_snapshot"
