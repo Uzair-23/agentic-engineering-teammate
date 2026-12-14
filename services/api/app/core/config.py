@@ -1,24 +1,33 @@
 from __future__ import annotations
 
 import json
+import re
+from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from pydantic import (
     AnyHttpUrl,
     BeforeValidator,
     EmailStr,
+    Field,
     PostgresDsn,
     RedisDsn,
+    SecretStr,
     TypeAdapter,
     ValidationError,
     field_validator,
+    model_validator,
 )
+from pydantic_core import InitErrorDetails
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 Environment = Literal["development", "test", "staging", "production"]
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
 
 _HTTP_URL_ADAPTER = TypeAdapter(AnyHttpUrl)
+_GITHUB_SLUG_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$")
+_MIN_WEBHOOK_SECRET_LENGTH = 16
+_MIN_STATE_SIGNING_SECRET_LENGTH = 32
 
 
 def _normalize_lower(value: Any) -> Any:
@@ -31,6 +40,38 @@ def _normalize_upper(value: Any) -> Any:
     if isinstance(value, str):
         return value.strip().upper()
     return value
+
+
+def _empty_str_to_none(value: Any) -> Any:
+    if isinstance(value, str):
+        stripped = value.strip()
+        return stripped if stripped else None
+    return value
+
+
+def _strip_optional_secret(value: Any) -> Any:
+    if isinstance(value, SecretStr):
+        stripped = value.get_secret_value().strip()
+        return SecretStr(stripped) if stripped else None
+    if isinstance(value, str):
+        stripped = value.strip()
+        return stripped if stripped else None
+    return value
+
+
+def _validate_http_url_no_query(url: AnyHttpUrl) -> AnyHttpUrl:
+    if url.query or url.fragment:
+        raise ValueError("URL must not include query parameters or fragments")
+    return url
+
+
+def _field_error(field: str, message: str) -> InitErrorDetails:
+    return {
+        "type": "value_error",
+        "loc": (field,),
+        "input": None,
+        "ctx": {"error": ValueError(message)},
+    }
 
 
 class ConfigurationError(RuntimeError):
@@ -51,6 +92,98 @@ class Settings(BaseSettings):
     REDIS_URL: RedisDsn
     CORS_ORIGINS: Annotated[list[str], NoDecode]
     DEV_USER_EMAIL: EmailStr
+
+    GITHUB_INTEGRATION_ENABLED: bool = False
+    GITHUB_APP_ID: Annotated[int | None, BeforeValidator(_empty_str_to_none)] = Field(
+        default=None,
+        ge=1,
+    )
+    GITHUB_APP_SLUG: Annotated[str | None, BeforeValidator(_empty_str_to_none)] = None
+    GITHUB_APP_PRIVATE_KEY_PATH: Annotated[Path | None, BeforeValidator(_empty_str_to_none)] = None
+    GITHUB_WEBHOOK_SECRET: Annotated[SecretStr | None, BeforeValidator(_strip_optional_secret)] = (
+        None
+    )
+    STATE_SIGNING_SECRET: Annotated[SecretStr | None, BeforeValidator(_strip_optional_secret)] = (
+        None
+    )
+    WEB_BASE_URL: Annotated[AnyHttpUrl | None, BeforeValidator(_empty_str_to_none)] = None
+    GITHUB_API_BASE_URL: AnyHttpUrl = AnyHttpUrl("https://api.github.com")
+
+    REPO_MAX_SIZE_MB: int = Field(default=50, ge=1)
+    REPO_MAX_FILE_COUNT: int = Field(default=1000, ge=1)
+    ISSUE_MAX_COMMENTS: int = Field(default=50, ge=1)
+    ISSUE_MAX_BODY_CHARS: int = Field(default=16000, ge=1)
+
+    @field_validator("GITHUB_APP_SLUG")
+    @classmethod
+    def _validate_github_app_slug(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not _GITHUB_SLUG_RE.fullmatch(value):
+            raise ValueError("must be a valid GitHub App slug using letters, digits, and hyphens")
+        return value
+
+    @field_validator("GITHUB_API_BASE_URL")
+    @classmethod
+    def _validate_github_api_base_url(cls, value: AnyHttpUrl) -> AnyHttpUrl:
+        return _validate_http_url_no_query(value)
+
+    @field_validator("WEB_BASE_URL")
+    @classmethod
+    def _validate_web_base_url(cls, value: AnyHttpUrl | None) -> AnyHttpUrl | None:
+        if value is None:
+            return None
+        return _validate_http_url_no_query(value)
+
+    @model_validator(mode="after")
+    def _validate_github_integration_requirements(self) -> Settings:
+        if not self.GITHUB_INTEGRATION_ENABLED:
+            return self
+
+        errors: list[InitErrorDetails] = []
+        required_message = "is required when GITHUB_INTEGRATION_ENABLED=true"
+
+        for field_name in ("GITHUB_APP_ID", "GITHUB_APP_SLUG", "WEB_BASE_URL"):
+            if getattr(self, field_name) is None:
+                errors.append(_field_error(field_name, required_message))
+
+        if self.GITHUB_APP_PRIVATE_KEY_PATH is None:
+            errors.append(_field_error("GITHUB_APP_PRIVATE_KEY_PATH", required_message))
+        else:
+            key_path_error = self._check_private_key_path(self.GITHUB_APP_PRIVATE_KEY_PATH)
+            if key_path_error is not None:
+                errors.append(_field_error("GITHUB_APP_PRIVATE_KEY_PATH", key_path_error))
+
+        for field_name, min_len in (
+            ("GITHUB_WEBHOOK_SECRET", _MIN_WEBHOOK_SECRET_LENGTH),
+            ("STATE_SIGNING_SECRET", _MIN_STATE_SIGNING_SECRET_LENGTH),
+        ):
+            secret_value: SecretStr | None = getattr(self, field_name)
+            if secret_value is None:
+                errors.append(_field_error(field_name, required_message))
+            elif len(secret_value.get_secret_value()) < min_len:
+                errors.append(_field_error(field_name, f"must be at least {min_len} characters"))
+
+        if errors:
+            raise ValidationError.from_exception_data(self.__class__.__name__, errors)
+
+        return self
+
+    @staticmethod
+    def _check_private_key_path(key_path: Path) -> str | None:
+        if not key_path.exists():
+            return "configured private key file does not exist"
+        if not key_path.is_file():
+            return "configured private key path must be a file"
+        try:
+            # Verify readability without retaining or logging key contents.
+            with key_path.open("rb") as handle:
+                first_byte = handle.read(1)
+        except OSError:
+            return "configured private key file is not readable"
+        if not first_byte:
+            return "configured private key file is empty"
+        return None
 
     @field_validator("CORS_ORIGINS", mode="before")
     @classmethod

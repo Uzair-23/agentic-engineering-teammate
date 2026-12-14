@@ -31,12 +31,15 @@ services:
 
   api:
     build:
-      context: ./services/api
-      dockerfile: ../../infra/docker/api.Dockerfile
+      context: .
+      dockerfile: infra/docker/api.Dockerfile
     restart: unless-stopped
     privileged: false
     security_opt:
       - no-new-privileges:true
+    secrets:
+      - source: github_app_private_key
+        target: github-app.pem
     environment:
       ENVIRONMENT: ${ENVIRONMENT:?ENVIRONMENT must be set in .env}
       LOG_LEVEL: ${LOG_LEVEL:?LOG_LEVEL must be set in .env}
@@ -44,6 +47,18 @@ services:
       REDIS_URL: ${REDIS_URL:?REDIS_URL must be set in .env}
       CORS_ORIGINS: ${CORS_ORIGINS:?CORS_ORIGINS must be set in .env}
       DEV_USER_EMAIL: ${DEV_USER_EMAIL:?DEV_USER_EMAIL must be set in .env}
+      GITHUB_INTEGRATION_ENABLED: ${GITHUB_INTEGRATION_ENABLED:-false}
+      GITHUB_APP_ID: ${GITHUB_APP_ID:-}
+      GITHUB_APP_SLUG: ${GITHUB_APP_SLUG:-}
+      GITHUB_APP_PRIVATE_KEY_PATH: ${GITHUB_APP_PRIVATE_KEY_PATH:-/run/secrets/github-app.pem}
+      GITHUB_WEBHOOK_SECRET: ${GITHUB_WEBHOOK_SECRET:-}
+      STATE_SIGNING_SECRET: ${STATE_SIGNING_SECRET:-}
+      WEB_BASE_URL: ${WEB_BASE_URL:-}
+      GITHUB_API_BASE_URL: ${GITHUB_API_BASE_URL:-https://api.github.com}
+      REPO_MAX_SIZE_MB: ${REPO_MAX_SIZE_MB:-50}
+      REPO_MAX_FILE_COUNT: ${REPO_MAX_FILE_COUNT:-1000}
+      ISSUE_MAX_COMMENTS: ${ISSUE_MAX_COMMENTS:-50}
+      ISSUE_MAX_BODY_CHARS: ${ISSUE_MAX_BODY_CHARS:-16000}
     ports:
       - "127.0.0.1:8000:8000"
     depends_on:
@@ -96,3 +111,7 @@ services:
 
 volumes:
   postgres_data:
+
+secrets:
+  github_app_private_key:
+    file: ./secrets/github-app.pem
