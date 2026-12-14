@@ -77,8 +77,14 @@ Every response also echoes `X-Request-ID` (validating short, safe inbound `X-Req
 | `GET` | `/health` | Dependency-free liveness probe | `200` |
 | `GET` | `/ready` | Postgres (`SELECT 1`) and Redis (`PING`) readiness probe | `200`, `503` |
 | `GET` | `/api/v1/me` | Current user profile (Phase 1 `DEV_USER_EMAIL` placeholder) | `200`, `401` |
-| `GET` | `/api/v1/repositories` | Paginated repositories accessible to current user | `200`, `401` |
-| `POST` | `/api/v1/tasks` | Idempotently create `Task(CREATED)`, `TaskRun(CREATED)`, and `AgentEvent(task_created)` | `201`, `200`, `400`, `401`, `404`, `422` |
+| `GET` | `/api/v1/github/install-url` | Generate single-use HMAC-signed GitHub App install URL (flag-gated) | `200`, `401`, `404` |
+| `GET` | `/api/v1/github/callback` | Verify state & installation, upsert connection, sync repos, redirect `302` (flag-gated) | `302`, `400`, `404` |
+| `POST` | `/api/v1/github/installations/{id}/sync` | Manually resync repositories for an owned installation (flag-gated) | `200`, `401`, `404`, `429`, `502` |
+| `POST` | `/api/v1/webhooks/github` | Verify `X-Hub-Signature-256`, dedupe `X-GitHub-Delivery`, process events (flag-gated) | `200`, `400`, `401`, `404`, `413`, `502` |
+| `GET` | `/api/v1/repositories` | Paginated active repositories for user's non-deleted installations | `200`, `401` |
+| `GET` | `/api/v1/repositories/{repository_id}/issues` | Paginated open/closed issues from GitHub excluding PRs (flag-gated) | `200`, `401`, `403`, `404`, `429`, `502` |
+| `GET` | `/api/v1/repositories/{repository_id}/issues/{number}` | Issue detail and bounded comments with truncation flags (flag-gated) | `200`, `401`, `403`, `404`, `429`, `502` |
+| `POST` | `/api/v1/tasks` | Idempotently validate issue (when enabled), create `Task`, `TaskRun`, `issue_snapshot`, and events | `201`, `200`, `400`, `401`, `403`, `404`, `422`, `429`, `502` |
 | `GET` | `/api/v1/tasks` | Paginated tasks created by current user (newest first) | `200`, `401` |
 | `GET` | `/api/v1/tasks/{task_id}` | Single task detail by UUID | `200`, `401`, `404` |
 | `GET` | `/api/v1/tasks/{task_id}/events` | Paginated chronological `AgentEvent` timeline for a task | `200`, `401`, `404` |

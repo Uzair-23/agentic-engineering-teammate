@@ -4,17 +4,19 @@ An AI software-engineering teammate that takes a well-scoped GitHub issue, inves
 
 ## Current Status
 
-**Phase 1: project foundation and backend skeleton** (FastAPI API + Alembic/Postgres + Redis + Compose stack + Next.js web shell + LLM Router with Gemini primary and disabled Groq fallback).
+**Phase 2: GitHub integration and repository ingestion** (read-only `packages/github-client`, GitHub App connect/sync & webhook verification, repository issue browsing & task ingestion in `services/api`, isolated checkout prototype in `services/sandbox-worker`, and `/repositories` + `/repositories/[id]` UI in `apps/web`).
 
 ## Repository Layout
 
-- `apps/web/` — Next.js (TypeScript strict, App Router, Tailwind CSS) dashboard shell
+- `apps/web/` — Next.js (TypeScript strict, App Router, Tailwind CSS) dashboard (`/`, `/repositories`, `/repositories/[id]`, `/tasks`)
+- `packages/github-client/` — Framework-free read-only GitHub App & REST API client (`httpx`, `PyJWT[crypto]`, `pydantic`)
 - `services/api/` — FastAPI application, SQLAlchemy 2.0 async models, Alembic migrations, `/health`, `/ready`, and `/api/v1` endpoints (see [services/api/README.md](services/api/README.md))
 - `services/agent-worker/` — Validated `LLM_*` settings and shared `LLMRouter` (`llm/router.py`) with Gemini `generateContent` adapter and disabled-by-default Groq fallback adapter
-- `infra/docker/` — Non-root Dockerfiles for `api` and `web`
-- `.github/workflows/ci.yml` — CI checks for `api`, `agent-worker`, and `web`
-- `docker-compose.yml` — Local `postgres` (16), `redis` (7), `api`, and `web` stack
-- `Makefile` — Convenience targets for stack lifecycle, migrations, seeding, linting, typechecking, and tests
+- `services/sandbox-worker/` — Isolated shallow-checkout prototype (`checkout/` module and `python -m checkout` CLI under Compose `tools` profile)
+- `infra/docker/` — Non-root Dockerfiles for `api`, `web`, and `sandbox-worker`
+- `.github/workflows/ci.yml` — Offline CI checks for `api`, `agent-worker`, `github-client`, `sandbox-worker`, and `web`
+- `docker-compose.yml` — Local `postgres` (16), `redis` (7), `api`, `web`, and `sandbox-worker` (`tools` profile)
+- `Makefile` — Convenience targets for stack lifecycle, migrations, seeding, `smee`, linting, typechecking, and tests
 
 ## Prerequisites
 
@@ -73,6 +75,30 @@ uv run python -m scripts.seed_dev_data
 - **API ReDoc:** `http://127.0.0.1:8000/redoc`
 - **API Details & Examples:** [services/api/README.md](services/api/README.md)
 
+## GitHub App Setup (Optional, for Phase 2 Integration)
+
+Keep `GITHUB_INTEGRATION_ENABLED=false` until you have configured a GitHub App and local secret files. Never commit real secrets, webhook secrets, or `.pem` files.
+
+1. **Create a GitHub App** with **read-only** repository permissions (write permissions are deferred until Phase 7):
+   - **Repository permissions:** `Contents: Read-only`, `Issues: Read-only`, `Metadata: Read-only`
+   - **Account permissions:** None
+   - **Subscribe to events:** `Installation`, `Installation repositories` (and optionally `Issues`)
+2. **Configure URLs** in the GitHub App settings:
+   - **Setup URL:** `http://localhost:8000/api/v1/github/callback` (leave **Request user authorization (OAuth) during installation** unchecked; check **Redirect on update** if desired)
+   - **Webhook URL:** `<your-smee-or-tunnel-url>/api/v1/webhooks/github` (for local development, create a channel at `https://smee.io` and forward it to `http://127.0.0.1:8000/api/v1/webhooks/github`)
+   - **Webhook secret:** generate a strong random string (`>= 16` chars) and set `GITHUB_WEBHOOK_SECRET` in `.env`
+3. **Place the private key file** (generated from GitHub App settings):
+   - Save the downloaded `.pem` file on the host at `./secrets/github-app.pem` (this directory is gitignored and excluded by `.dockerignore`).
+   - Compose mounts `./secrets/github-app.pem` read-only at `/run/secrets/github-app.pem` inside `api` and `sandbox-worker`; set `GITHUB_APP_PRIVATE_KEY_PATH=/run/secrets/github-app.pem` in `.env`.
+4. **Update `.env`** from [.env.example](.env.example):
+   - Set `GITHUB_INTEGRATION_ENABLED=true`, `GITHUB_APP_ID=<app-id>`, `GITHUB_APP_SLUG=<app-slug>`, `GITHUB_WEBHOOK_SECRET=<webhook-secret>`, `STATE_SIGNING_SECRET=<random-32+-char-secret>`, and `WEB_BASE_URL=http://localhost:3000` (or `http://localhost:${WEB_HOST_PORT}`).
+5. **Forward local webhooks with `smee`:**
+   ```bash
+   export SMEE_URL="https://smee.io/<channel-id>"
+   make smee
+   # Run the printed npx smee-client command in a separate terminal
+   ```
+
 ## Running Checks
 
 With `TEST_DATABASE_URL` and `TEST_REDIS_URL` pointing to your running Compose Postgres and Redis on `127.0.0.1`, run everything from the repo root:
@@ -94,6 +120,22 @@ Or per service:
 - **Agent Worker (`services/agent-worker`, mocked SDK/fakes only):**
   ```bash
   cd services/agent-worker
+  uv run ruff check .
+  uv run ruff format --check .
+  uv run mypy .
+  uv run pytest -v
+  ```
+- **GitHub Client (`packages/github-client`, `MockTransport` only):**
+  ```bash
+  cd packages/github-client
+  uv run ruff check .
+  uv run ruff format --check .
+  uv run mypy .
+  uv run pytest -v
+  ```
+- **Sandbox Worker (`services/sandbox-worker`, local bare repo only):**
+  ```bash
+  cd services/sandbox-worker
   uv run ruff check .
   uv run ruff format --check .
   uv run mypy .

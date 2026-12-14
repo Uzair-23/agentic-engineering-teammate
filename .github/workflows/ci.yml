@@ -57,6 +57,12 @@ jobs:
       TEST_REDIS_URL: redis://127.0.0.1:6379/0
       CORS_ORIGINS: http://localhost:3000
       DEV_USER_EMAIL: ci-dev@example.com
+      GITHUB_INTEGRATION_ENABLED: "false"
+      GITHUB_API_BASE_URL: https://api.github.com
+      REPO_MAX_SIZE_MB: "50"
+      REPO_MAX_FILE_COUNT: "1000"
+      ISSUE_MAX_COMMENTS: "50"
+      ISSUE_MAX_BODY_CHARS: "16000"
 
     steps:
       - name: Checkout repository
@@ -181,3 +187,69 @@ jobs:
         env:
           NEXT_PUBLIC_API_BASE_URL: http://localhost:8000
         run: npm run build
+
+  github-client:
+    name: GitHub Client (lint, types, mocked pytest)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: packages/github-client
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv (Python 3.12)
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: packages/github-client/uv.lock
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Ruff lint
+        run: uv run ruff check .
+
+      - name: Ruff format check
+        run: uv run ruff format --check .
+
+      - name: Mypy strict type check
+        run: uv run mypy .
+
+      - name: Run pytest (MockTransport only)
+        run: uv run pytest -v
+
+  sandbox-worker:
+    name: Sandbox Worker (lint, types, bare-repo pytest)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: services/sandbox-worker
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv (Python 3.12)
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: services/sandbox-worker/uv.lock
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Ruff lint
+        run: uv run ruff check .
+
+      - name: Ruff format check
+        run: uv run ruff format --check .
+
+      - name: Mypy strict type check
+        run: uv run mypy .
+
+      - name: Run pytest (local bare git repo only)
+        run: uv run pytest -v

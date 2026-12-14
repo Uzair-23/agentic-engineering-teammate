@@ -1,7 +1,8 @@
-.PHONY: up down logs migrate seed \
-	lint lint-api lint-worker lint-web format-api format-worker \
-	typecheck typecheck-api typecheck-worker typecheck-web \
-	test test-api test-worker build-web check
+.PHONY: up down logs migrate seed smee \
+	lint lint-api lint-worker lint-github-client lint-sandbox-worker lint-web \
+	format-api format-worker format-github-client format-sandbox-worker \
+	typecheck typecheck-api typecheck-worker typecheck-github-client typecheck-sandbox-worker typecheck-web \
+	test test-api test-worker test-github-client test-sandbox-worker build-web check
 
 up:
 	docker compose up -d --build
@@ -18,6 +19,10 @@ migrate:
 seed:
 	docker compose run --rm api python -m scripts.seed_dev_data
 
+smee:
+	$(info npx --yes smee-client --url "$(or $(SMEE_URL),https://smee.io/<channel-id>)" --target http://127.0.0.1:8000/api/v1/webhooks/github)
+	@:
+
 lint-api:
 	cd services/api && uv run ruff check .
 
@@ -30,10 +35,22 @@ lint-worker:
 format-worker:
 	cd services/agent-worker && uv run ruff format --check .
 
+lint-github-client:
+	cd packages/github-client && uv run ruff check .
+
+format-github-client:
+	cd packages/github-client && uv run ruff format --check .
+
+lint-sandbox-worker:
+	cd services/sandbox-worker && uv run ruff check .
+
+format-sandbox-worker:
+	cd services/sandbox-worker && uv run ruff format --check .
+
 lint-web:
 	cd apps/web && npm run lint
 
-lint: lint-api format-api lint-worker format-worker lint-web
+lint: lint-api format-api lint-worker format-worker lint-github-client format-github-client lint-sandbox-worker format-sandbox-worker lint-web
 
 typecheck-api:
 	cd services/api && uv run mypy .
@@ -41,10 +58,16 @@ typecheck-api:
 typecheck-worker:
 	cd services/agent-worker && uv run mypy .
 
+typecheck-github-client:
+	cd packages/github-client && uv run mypy .
+
+typecheck-sandbox-worker:
+	cd services/sandbox-worker && uv run mypy .
+
 typecheck-web:
 	cd apps/web && npm run typecheck
 
-typecheck: typecheck-api typecheck-worker typecheck-web
+typecheck: typecheck-api typecheck-worker typecheck-github-client typecheck-sandbox-worker typecheck-web
 
 test-api:
 	cd services/api && uv run pytest -v
@@ -52,7 +75,13 @@ test-api:
 test-worker:
 	cd services/agent-worker && uv run pytest -v
 
-test: test-api test-worker
+test-github-client:
+	cd packages/github-client && uv run pytest -v
+
+test-sandbox-worker:
+	cd services/sandbox-worker && uv run pytest -v
+
+test: test-api test-worker test-github-client test-sandbox-worker
 
 build-web:
 	cd apps/web && npm run build
