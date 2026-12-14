@@ -24,6 +24,8 @@ export interface Task {
   id: string;
   repository_id: string;
   issue_number: number;
+  issue_title?: string | null;
+  issue_url?: string | null;
   status: TaskStatus;
   current_stage: string | null;
   failure_reason: string | null;
@@ -31,6 +33,83 @@ export interface Task {
   idempotency_key: string;
   created_at: string;
   updated_at: string;
+}
+
+export interface Repository {
+  id: string;
+  installation_id: string;
+  github_repo_id: number;
+  owner: string;
+  name: string;
+  default_branch: string;
+  language: string | null;
+  is_private: boolean;
+  size_kb: number;
+  archived: boolean;
+  is_active: boolean;
+  synced_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface GitHubInstallUrlResponse {
+  install_url: string;
+  expires_in_seconds: number;
+}
+
+export interface GitHubSyncResponse {
+  installation_id: string;
+  github_installation_id: number;
+  synced_count: number;
+  deactivated_count: number;
+  synced_at: string;
+}
+
+export interface RepositoryIssueLabel {
+  name: string;
+  color: string | null;
+}
+
+export interface RepositoryIssueSummary {
+  number: number;
+  title: string;
+  state: "open" | "closed";
+  labels: RepositoryIssueLabel[];
+  author: string | null;
+  html_url: string;
+  updated_at: string;
+  comments_count: number;
+}
+
+export interface RepositoryIssueListResponse {
+  items: RepositoryIssueSummary[];
+  page: number;
+  per_page: number;
+  has_next: boolean;
+}
+
+export interface RepositoryIssueComment {
+  id: number;
+  author: string | null;
+  body: string;
+  truncated: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RepositoryIssueDetail {
+  number: number;
+  title: string;
+  body: string | null;
+  body_truncated: boolean;
+  state: "open" | "closed";
+  labels: RepositoryIssueLabel[];
+  author: string | null;
+  url: string;
+  updated_at: string;
+  comments_count: number;
+  comments_truncated: boolean;
+  comments: RepositoryIssueComment[];
 }
 
 export interface AgentEvent {
@@ -59,12 +138,14 @@ export interface ReadinessResult {
 export class ApiError extends Error {
   readonly status: number;
   readonly detail: string;
+  readonly code: string | null;
 
-  constructor(status: number, detail: string) {
+  constructor(status: number, detail: string, code: string | null = null) {
     super(detail);
     this.name = "ApiError";
     this.status = status;
     this.detail = detail;
+    this.code = code;
   }
 }
 
@@ -76,14 +157,30 @@ export function getApiBaseUrl(): string {
   return raw.trim().replace(/\/+$/, "");
 }
 
-function extractErrorDetail(body: unknown, fallback: string): string {
+function extractErrorInfo(
+  body: unknown,
+  fallback: string,
+): { code: string | null; message: string } {
   if (typeof body === "object" && body !== null && "detail" in body) {
     const detail = (body as { detail?: unknown }).detail;
     if (typeof detail === "string" && detail.trim().length > 0) {
-      return detail;
+      return { code: null, message: detail };
+    }
+    if (typeof detail === "object" && detail !== null) {
+      const maybeCode = (detail as { code?: unknown }).code;
+      const maybeMessage = (detail as { message?: unknown }).message;
+      const code =
+        typeof maybeCode === "string" && maybeCode.trim().length > 0
+          ? maybeCode
+          : null;
+      const message =
+        typeof maybeMessage === "string" && maybeMessage.trim().length > 0
+          ? maybeMessage
+          : fallback;
+      return { code, message };
     }
   }
-  return fallback;
+  return { code: null, message: fallback };
 }
 
 async function parseJsonSafe(response: Response): Promise<unknown> {
@@ -98,22 +195,35 @@ async function parseJsonSafe(response: Response): Promise<unknown> {
   }
 }
 
-async function requestJson<T>(path: string): Promise<T> {
+interface RequestOptions {
+  method?: "GET" | "POST";
+  headers?: Record<string, string>;
+  body?: string;
+}
+
+async function requestJson<T>(path: string, options: RequestOptions = {}): Promise<T> {
   const baseUrl = getApiBaseUrl();
+  const method = options.method ?? "GET";
+  const headers: Record<string, string> = {
+    Accept: "application/json",
+    ...(options.body ? { "Content-Type": "application/json" } : {}),
+    ...options.headers,
+  };
+
   const response = await fetch(`${baseUrl}${path}`, {
-    method: "GET",
+    method,
     cache: "no-store",
-    headers: {
-      Accept: "application/json",
-    },
+    headers,
+    body: options.body,
   });
 
   const body = await parseJsonSafe(response);
   if (!response.ok) {
-    throw new ApiError(
-      response.status,
-      extractErrorDetail(body, `Request failed with HTTP ${response.status}`),
+    const errorInfo = extractErrorInfo(
+      body,
+      `Request failed with HTTP ${response.status}`,
     );
+    throw new ApiError(response.status, errorInfo.message, errorInfo.code);
   }
   if (body === null) {
     throw new ApiError(response.status, "API returned an empty response body.");
@@ -151,8 +261,76 @@ export async function getReady(): Promise<ReadinessResult> {
 
   throw new ApiError(
     response.status,
-    extractErrorDetail(body, `Readiness check failed with HTTP ${response.status}`),
+    extractErrorInfo(body, `Readiness check failed with HTTP ${response.status}`).message,
   );
+}
+
+export function listRepositories(
+  limit = 50,
+  offset = 0,
+): Promise<PaginatedResponse<Repository>> {
+  const params = new URLSearchParams({
+    limit: String(limit),
+    offset: String(offset),
+  });
+  return requestJson<PaginatedResponse<Repository>>(
+    `/api/v1/repositories?${params.toString()}`,
+  );
+}
+
+export function getGitHubInstallUrl(): Promise<GitHubInstallUrlResponse> {
+  return requestJson<GitHubInstallUrlResponse>("/api/v1/github/install-url");
+}
+
+export function syncGitHubInstallation(
+  installationId: string,
+): Promise<GitHubSyncResponse> {
+  return requestJson<GitHubSyncResponse>(
+    `/api/v1/github/installations/${encodeURIComponent(installationId)}/sync`,
+    { method: "POST" },
+  );
+}
+
+export function listRepositoryIssues(
+  repositoryId: string,
+  state: "open" | "closed" | "all" = "open",
+  page = 1,
+  perPage = 20,
+): Promise<RepositoryIssueListResponse> {
+  const params = new URLSearchParams({
+    state,
+    page: String(page),
+    per_page: String(perPage),
+  });
+  return requestJson<RepositoryIssueListResponse>(
+    `/api/v1/repositories/${encodeURIComponent(repositoryId)}/issues?${params.toString()}`,
+  );
+}
+
+export function getRepositoryIssueDetail(
+  repositoryId: string,
+  issueNumber: number,
+): Promise<RepositoryIssueDetail> {
+  return requestJson<RepositoryIssueDetail>(
+    `/api/v1/repositories/${encodeURIComponent(repositoryId)}/issues/${issueNumber}`,
+  );
+}
+
+export function createTask(
+  repositoryId: string,
+  issueNumber: number,
+  idempotencyKey: string,
+): Promise<Task> {
+  return requestJson<Task>("/api/v1/tasks", {
+    method: "POST",
+    headers: {
+      "Idempotency-Key": idempotencyKey,
+    },
+    body: JSON.stringify({
+      repository_id: repositoryId,
+      issue_number: issueNumber,
+    }),
+  });
 }
 
 export function listTasks(

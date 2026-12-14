@@ -28,6 +28,12 @@ export default function RootLayout({ children }: { children: ReactNode }) {
                 Status
               </Link>
               <Link
+                href="/repositories"
+                className="hover:text-slate-900 dark:hover:text-zinc-100"
+              >
+                Repositories
+              </Link>
+              <Link
                 href="/tasks"
                 className="hover:text-slate-900 dark:hover:text-zinc-100"
               >
