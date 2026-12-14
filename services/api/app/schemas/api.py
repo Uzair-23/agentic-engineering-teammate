@@ -67,6 +67,12 @@ class GitHubSyncResponse(BaseModel):
     synced_at: datetime
 
 
+class WebhookAckResponse(BaseModel):
+    """Acknowledgement payload returned by POST /api/v1/webhooks/github."""
+
+    status: str
+
+
 class TaskCreate(BaseModel):
     """Request payload for creating a task for a repository issue."""
 
