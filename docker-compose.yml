@@ -50,7 +50,7 @@ services:
       GITHUB_INTEGRATION_ENABLED: ${GITHUB_INTEGRATION_ENABLED:-false}
       GITHUB_APP_ID: ${GITHUB_APP_ID:-}
       GITHUB_APP_SLUG: ${GITHUB_APP_SLUG:-}
-      GITHUB_APP_PRIVATE_KEY_PATH: ${GITHUB_APP_PRIVATE_KEY_PATH:-/run/secrets/github-app.pem}
+      GITHUB_APP_PRIVATE_KEY_PATH: /run/secrets/github-app.pem
       GITHUB_WEBHOOK_SECRET: ${GITHUB_WEBHOOK_SECRET:-}
       STATE_SIGNING_SECRET: ${STATE_SIGNING_SECRET:-}
       WEB_BASE_URL: ${WEB_BASE_URL:-}
@@ -132,7 +132,7 @@ services:
       - sandbox_workspace:/workspace:rw
     environment:
       GITHUB_APP_ID: ${GITHUB_APP_ID:-}
-      GITHUB_APP_PRIVATE_KEY_PATH: ${GITHUB_APP_PRIVATE_KEY_PATH:-/run/secrets/github-app.pem}
+      GITHUB_APP_PRIVATE_KEY_PATH: /run/secrets/github-app.pem
       GITHUB_API_BASE_URL: ${GITHUB_API_BASE_URL:-https://api.github.com}
       CHECKOUT_WORKSPACE_ROOT: ${CHECKOUT_WORKSPACE_ROOT:-/workspace}
       REPO_MAX_SIZE_MB: ${REPO_MAX_SIZE_MB:-50}
