@@ -1,13 +1,38 @@
-"""Framework-free GitHub App and REST API client skeleton."""
+"""Framework-free read-only GitHub App and REST API client."""
 
 from github_client.client import GitHubClient, GitHubClientConfig
-from github_client.exceptions import GitHubClientError
-from github_client.schemas import GitHubIssue, GitHubRepository
+from github_client.exceptions import (
+    GitHubClientError,
+    NotFound,
+    PermissionDenied,
+    RateLimited,
+    Unauthorized,
+    Upstream,
+)
+from github_client.schemas import (
+    GitHubInstallation,
+    GitHubIssue,
+    GitHubIssueComment,
+    GitHubLabel,
+    GitHubRepository,
+    PaginatedIssues,
+    PaginatedRepositories,
+)
 
 __all__ = [
     "GitHubClient",
     "GitHubClientConfig",
     "GitHubClientError",
+    "GitHubInstallation",
     "GitHubIssue",
+    "GitHubIssueComment",
+    "GitHubLabel",
     "GitHubRepository",
+    "NotFound",
+    "PaginatedIssues",
+    "PaginatedRepositories",
+    "PermissionDenied",
+    "RateLimited",
+    "Unauthorized",
+    "Upstream",
 ]
