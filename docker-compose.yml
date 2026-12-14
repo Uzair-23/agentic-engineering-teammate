@@ -109,8 +109,39 @@ services:
       retries: 5
       start_period: 10s
 
+  sandbox-worker:
+    profiles: ["tools"]
+    build:
+      context: .
+      dockerfile: infra/docker/sandbox-worker.Dockerfile
+    privileged: false
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    pids_limit: 64
+    mem_limit: 512m
+    cpus: 1.0
+    secrets:
+      - source: github_app_private_key
+        target: github-app.pem
+    volumes:
+      - sandbox_workspace:/workspace:rw
+    environment:
+      GITHUB_APP_ID: ${GITHUB_APP_ID:-}
+      GITHUB_APP_PRIVATE_KEY_PATH: ${GITHUB_APP_PRIVATE_KEY_PATH:-/run/secrets/github-app.pem}
+      GITHUB_API_BASE_URL: ${GITHUB_API_BASE_URL:-https://api.github.com}
+      CHECKOUT_WORKSPACE_ROOT: ${CHECKOUT_WORKSPACE_ROOT:-/workspace}
+      REPO_MAX_SIZE_MB: ${REPO_MAX_SIZE_MB:-50}
+      REPO_MAX_FILE_COUNT: ${REPO_MAX_FILE_COUNT:-1000}
+      CHECKOUT_TIMEOUT_SECONDS: ${CHECKOUT_TIMEOUT_SECONDS:-120}
+
 volumes:
   postgres_data:
+  sandbox_workspace:
 
 secrets:
   github_app_private_key:
