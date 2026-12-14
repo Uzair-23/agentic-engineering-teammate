@@ -37,6 +37,22 @@ def require_github_enabled(
     return settings
 
 
+def get_optional_github_client(
+    request: Request,
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> GitHubClient | None:
+    """Return the GitHub App client when enabled, or None when disabled."""
+    if not settings.GITHUB_INTEGRATION_ENABLED:
+        return None
+    client = getattr(request.app.state, "github_client", None)
+    if not isinstance(client, GitHubClient):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="GitHub client is not initialized",
+        )
+    return client
+
+
 def get_github_client(
     request: Request,
     _settings: Annotated[Settings, Depends(require_github_enabled)],
@@ -75,3 +91,4 @@ CurrentUser = Annotated[User, Depends(get_current_user)]
 AppSettings = Annotated[Settings, Depends(get_settings)]
 RedisClient = Annotated[Redis, Depends(get_redis_client)]
 GitHubAppClient = Annotated[GitHubClient, Depends(get_github_client)]
+OptionalGitHubAppClient = Annotated[GitHubClient | None, Depends(get_optional_github_client)]

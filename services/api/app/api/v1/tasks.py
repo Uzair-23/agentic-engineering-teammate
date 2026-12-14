@@ -1,15 +1,31 @@
 from __future__ import annotations
 
-from typing import Annotated
+import math
+from datetime import UTC, datetime
+from typing import Annotated, NoReturn
 from uuid import UUID
 
 from fastapi import APIRouter, Header, HTTPException, Query, Response, status
+from github_client import (
+    GitHubClient,
+    GitHubClientError,
+    GitHubIssue,
+    GitHubIssueComment,
+    GitHubRepository,
+    IssueIsPullRequest,
+    NotFound,
+    PermissionDenied,
+    RateLimited,
+    Unauthorized,
+)
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 
-from app.api.deps import CurrentUser, DbSession
+from app.api.deps import AppSettings, CurrentUser, DbSession, OptionalGitHubAppClient
+from app.core.config import Settings
 from app.models import (
     AgentEvent,
+    Artifact,
     GitHubInstallation,
     Repository,
     Task,
@@ -17,8 +33,130 @@ from app.models import (
     TaskStatus,
 )
 from app.schemas import EventRead, PaginatedResponse, TaskCreate, TaskRead
+from app.services.issue_snapshot import build_issue_snapshot
 
 router = APIRouter(prefix="/tasks", tags=["tasks"])
+
+_DEFAULT_RETRY_AFTER_SECONDS = 60
+
+
+def _typed_error(
+    status_code: int,
+    code: str,
+    message: str,
+    *,
+    headers: dict[str, str] | None = None,
+) -> NoReturn:
+    raise HTTPException(
+        status_code=status_code,
+        detail={"code": code, "message": message},
+        headers=headers,
+    )
+
+
+def _retry_after_seconds(exc: RateLimited) -> int:
+    if exc.retry_after_seconds is not None:
+        return max(1, math.ceil(exc.retry_after_seconds))
+    if exc.reset_at is not None:
+        return max(1, math.ceil((exc.reset_at - datetime.now(UTC)).total_seconds()))
+    return _DEFAULT_RETRY_AFTER_SECONDS
+
+
+def _map_task_github_error(exc: GitHubClientError, *, context: str) -> NoReturn:
+    if isinstance(exc, IssueIsPullRequest):
+        _typed_error(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            "issue_is_pull_request",
+            "The specified GitHub number refers to a pull request, not an issue",
+        )
+    if isinstance(exc, NotFound):
+        if context == "repository":
+            _typed_error(
+                status.HTTP_403_FORBIDDEN,
+                "repository_not_connected",
+                "Repository is no longer accessible on the connected GitHub installation",
+            )
+        _typed_error(
+            status.HTTP_404_NOT_FOUND,
+            "issue_not_found",
+            "The specified GitHub issue was not found",
+        )
+    if isinstance(exc, (PermissionDenied, Unauthorized)):
+        _typed_error(
+            status.HTTP_403_FORBIDDEN,
+            "repository_not_connected",
+            "GitHub App lacks permission to access this repository",
+        )
+    if isinstance(exc, RateLimited):
+        _typed_error(
+            status.HTTP_429_TOO_MANY_REQUESTS,
+            "github_rate_limited",
+            "GitHub API rate limit exceeded; retry later",
+            headers={"Retry-After": str(_retry_after_seconds(exc))},
+        )
+    _typed_error(
+        status.HTTP_502_BAD_GATEWAY,
+        "github_upstream_error",
+        "GitHub upstream request failed while ingesting issue",
+    )
+
+
+async def _fetch_validated_issue_bundle(
+    github_client: GitHubClient,
+    settings: Settings,
+    installation: GitHubInstallation,
+    repository: Repository,
+    issue_number: int,
+) -> tuple[GitHubRepository, GitHubIssue, list[GitHubIssueComment], str | None]:
+    try:
+        remote_repo = await github_client.get_repository(
+            installation.installation_id,
+            repository.owner,
+            repository.name,
+        )
+    except GitHubClientError as exc:
+        _map_task_github_error(exc, context="repository")
+
+    raw_lang = remote_repo.language
+    normalized_lang = (
+        raw_lang.strip().lower() if isinstance(raw_lang, str) and raw_lang.strip() else None
+    )
+    if normalized_lang is not None and normalized_lang not in settings.SUPPORTED_LANGUAGES:
+        _typed_error(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            "repository_unsupported",
+            f"Repository primary language {raw_lang!r} is outside supported languages",
+        )
+
+    try:
+        issue = await github_client.get_issue(
+            installation.installation_id,
+            repository.owner,
+            repository.name,
+            issue_number,
+        )
+    except GitHubClientError as exc:
+        _map_task_github_error(exc, context="issue")
+
+    if issue.state != "open":
+        _typed_error(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            "issue_closed",
+            f"GitHub issue #{issue_number} is closed; only open issues are accepted",
+        )
+
+    try:
+        comments = await github_client.list_issue_comments(
+            installation.installation_id,
+            repository.owner,
+            repository.name,
+            issue_number,
+            max_comments=settings.ISSUE_MAX_COMMENTS,
+        )
+    except GitHubClientError as exc:
+        _map_task_github_error(exc, context="issue")
+
+    return remote_repo, issue, comments, normalized_lang
 
 
 async def _get_owned_task(
@@ -45,9 +183,11 @@ async def create_task(
     current_user: CurrentUser,
     session: DbSession,
     response: Response,
+    settings: AppSettings,
+    github_client: OptionalGitHubAppClient,
     idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ) -> TaskRead:
-    """Create a durable task, initial run, and task_created event idempotently."""
+    """Create a durable task, run, snapshot artifact, and events idempotently."""
     if idempotency_key is None or not idempotency_key.strip():
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -72,25 +212,69 @@ async def create_task(
         response.status_code = status.HTTP_200_OK
         return TaskRead.model_validate(existing)
 
-    repository = (
+    repo_row = (
         await session.execute(
-            select(Repository)
+            select(Repository, GitHubInstallation)
             .join(GitHubInstallation, Repository.installation_id == GitHubInstallation.id)
             .where(
                 Repository.id == payload.repository_id,
                 GitHubInstallation.user_id == current_user.id,
             ),
         )
-    ).scalar_one_or_none()
-    if repository is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Repository not found",
+    ).first()
+    if repo_row is None:
+        _typed_error(
+            status.HTTP_404_NOT_FOUND,
+            "repository_not_found",
+            "Repository not found",
+        )
+    repository, installation = repo_row[0], repo_row[1]
+
+    if (
+        not repository.is_active
+        or installation.deleted_at is not None
+        or installation.suspended_at is not None
+    ):
+        _typed_error(
+            status.HTTP_403_FORBIDDEN,
+            "repository_not_connected",
+            "Repository is not actively connected to a GitHub installation",
+        )
+
+    issue_title: str | None = None
+    issue_url: str | None = None
+    snapshot_payload: dict[str, object] | None = None
+    unknown_language_warning = False
+
+    if github_client is not None:
+        (
+            remote_repo,
+            issue,
+            comments,
+            normalized_lang,
+        ) = await _fetch_validated_issue_bundle(
+            github_client,
+            settings,
+            installation,
+            repository,
+            payload.issue_number,
+        )
+        repository.language = remote_repo.language
+        issue_title = issue.title[:512]
+        issue_url = str(issue.html_url)[:1024]
+        unknown_language_warning = normalized_lang is None
+        snapshot_payload = build_issue_snapshot(
+            issue,
+            comments,
+            max_comments=settings.ISSUE_MAX_COMMENTS,
+            max_body_chars=settings.ISSUE_MAX_BODY_CHARS,
         )
 
     task = Task(
         repository_id=repository.id,
         issue_number=payload.issue_number,
+        issue_title=issue_title,
+        issue_url=issue_url,
         status=TaskStatus.CREATED,
         current_stage="created",
         failure_reason=None,
@@ -107,17 +291,65 @@ async def create_task(
             session.add(run)
             await session.flush()
 
-            event = AgentEvent(
-                run_id=run.id,
-                agent="api",
-                event_type="task_created",
-                payload={
-                    "task_id": str(task.id),
-                    "repository_id": str(repository.id),
-                    "issue_number": payload.issue_number,
-                },
+            session.add(
+                AgentEvent(
+                    run_id=run.id,
+                    agent="api",
+                    event_type="task_created",
+                    payload={
+                        "task_id": str(task.id),
+                        "repository_id": str(repository.id),
+                        "issue_number": payload.issue_number,
+                    },
+                )
             )
-            session.add(event)
+
+            if snapshot_payload is not None:
+                artifact = Artifact(
+                    run_id=run.id,
+                    artifact_type="issue_snapshot",
+                    storage_key=f"db://task-runs/{run.id}/issue_snapshot.json",
+                    artifact_metadata=snapshot_payload,
+                )
+                session.add(artifact)
+                await session.flush()
+
+                comments_list = snapshot_payload.get("comments")
+                comments_count = len(comments_list) if isinstance(comments_list, list) else 0
+                session.add(
+                    AgentEvent(
+                        run_id=run.id,
+                        agent="api",
+                        event_type="issue_ingested",
+                        payload={
+                            "task_id": str(task.id),
+                            "repository_id": str(repository.id),
+                            "issue_number": payload.issue_number,
+                            "artifact_id": str(artifact.id),
+                            "content_hash": snapshot_payload.get("content_hash"),
+                            "comments_ingested": comments_count,
+                            "untrusted": True,
+                        },
+                    )
+                )
+
+            if unknown_language_warning:
+                session.add(
+                    AgentEvent(
+                        run_id=run.id,
+                        agent="api",
+                        event_type="repository_language_unknown",
+                        payload={
+                            "level": "warning",
+                            "repository_id": str(repository.id),
+                            "message": (
+                                "GitHub reported no primary language for this repository; "
+                                "allowing task creation under configured policy"
+                            ),
+                        },
+                    )
+                )
+
             await session.flush()
     except IntegrityError:
         await session.rollback()

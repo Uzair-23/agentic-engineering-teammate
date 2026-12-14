@@ -113,6 +113,42 @@ class Settings(BaseSettings):
     REPO_MAX_FILE_COUNT: int = Field(default=1000, ge=1)
     ISSUE_MAX_COMMENTS: int = Field(default=50, ge=1)
     ISSUE_MAX_BODY_CHARS: int = Field(default=16000, ge=1)
+    SUPPORTED_LANGUAGES: Annotated[list[str], NoDecode] = Field(
+        default_factory=lambda: ["python"],
+    )
+
+    @field_validator("SUPPORTED_LANGUAGES", mode="before")
+    @classmethod
+    def _parse_supported_languages(cls, value: Any) -> list[str]:
+        raw_items: list[str]
+        if isinstance(value, str):
+            stripped = value.strip()
+            if not stripped:
+                raise ValueError("must contain at least one supported language")
+            if stripped.startswith("["):
+                try:
+                    decoded = json.loads(stripped)
+                except json.JSONDecodeError as exc:
+                    raise ValueError(
+                        "must be valid JSON or a comma-separated list of languages"
+                    ) from exc
+                if not isinstance(decoded, list) or not all(
+                    isinstance(item, str) for item in decoded
+                ):
+                    raise ValueError("must be a list of language strings")
+                raw_items = [item.strip().lower() for item in decoded if item.strip()]
+            else:
+                raw_items = [item.strip().lower() for item in stripped.split(",") if item.strip()]
+        elif isinstance(value, list):
+            if not all(isinstance(item, str) for item in value):
+                raise ValueError("must be a list of language strings")
+            raw_items = [item.strip().lower() for item in value if item.strip()]
+        else:
+            raise ValueError("must be a list of language names or a comma-separated string")
+
+        if not raw_items:
+            raise ValueError("must contain at least one supported language")
+        return list(dict.fromkeys(raw_items))
 
     @field_validator("GITHUB_APP_SLUG")
     @classmethod

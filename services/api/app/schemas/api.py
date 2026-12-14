@@ -161,6 +161,8 @@ class TaskRead(BaseModel):
     id: UUID
     repository_id: UUID
     issue_number: int
+    issue_title: str | None = None
+    issue_url: str | None = None
     status: TaskStatus
     current_stage: str | None
     failure_reason: str | None
