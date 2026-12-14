@@ -23,6 +23,10 @@ class NotFound(GitHubClientError):
     """Raised when the requested GitHub resource does not exist or is a pull request (HTTP 404)."""
 
 
+class IssueIsPullRequest(NotFound):
+    """Raised when an issue lookup resolves to a pull request instead of an issue."""
+
+
 class RateLimited(GitHubClientError):
     """Raised when GitHub rate limits a request (HTTP 429 or rate-limit 403)."""
 

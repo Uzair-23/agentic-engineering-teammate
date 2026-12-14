@@ -3,6 +3,7 @@
 from github_client.client import GitHubClient, GitHubClientConfig
 from github_client.exceptions import (
     GitHubClientError,
+    IssueIsPullRequest,
     NotFound,
     PermissionDenied,
     RateLimited,
@@ -28,6 +29,7 @@ __all__ = [
     "GitHubIssueComment",
     "GitHubLabel",
     "GitHubRepository",
+    "IssueIsPullRequest",
     "NotFound",
     "PaginatedIssues",
     "PaginatedRepositories",

@@ -15,6 +15,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from github_client import (
     GitHubClient,
     GitHubClientConfig,
+    IssueIsPullRequest,
     NotFound,
     PermissionDenied,
     RateLimited,
@@ -325,7 +326,7 @@ async def test_read_only_methods_and_pr_exclusion(
         issue = await client.get_issue(77, "acme", "alpha", 10)
         assert issue.number == 10
 
-        with pytest.raises(NotFound):
+        with pytest.raises(IssueIsPullRequest):
             await client.get_issue(77, "acme", "alpha", 11)
 
         comments = await client.list_issue_comments(77, "acme", "alpha", 10, max_comments=3)

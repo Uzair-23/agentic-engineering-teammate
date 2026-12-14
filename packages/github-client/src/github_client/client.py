@@ -17,6 +17,7 @@ from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, ValidationError
 
 from github_client.exceptions import (
     GitHubClientError,
+    IssueIsPullRequest,
     NotFound,
     PermissionDenied,
     RateLimited,
@@ -204,6 +205,10 @@ class GitHubClient:
         except Exception as exc:
             raise GitHubClientError("Failed to sign GitHub App JWT") from exc
         return str(encoded)
+
+    async def get_installation_token(self, installation_id: int) -> str:
+        """Return a short-lived in-memory cached GitHub installation access token."""
+        return await self._get_installation_token(installation_id)
 
     async def _get_installation_token(self, installation_id: int) -> str:
         _validate_positive_int(installation_id, "installation_id")
@@ -522,7 +527,7 @@ class GitHubClient:
         )
         payload = self._decode_json_object(response)
         if "pull_request" in payload:
-            raise NotFound(
+            raise IssueIsPullRequest(
                 f"GitHub item #{issue_number} is a pull request, not an issue",
                 status_code=404,
             )
