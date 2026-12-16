@@ -75,6 +75,9 @@ jobs:
           enable-cache: true
           cache-dependency-glob: services/api/uv.lock
 
+      - name: Install ripgrep
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ripgrep
+
       - name: Install dependencies
         run: uv sync --frozen
 
@@ -160,6 +163,9 @@ jobs:
           enable-cache: true
           cache-dependency-glob: services/agent-worker/uv.lock
 
+      - name: Install ripgrep
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ripgrep
+
       - name: Install dependencies
         run: uv sync --frozen
 
@@ -225,6 +231,9 @@ jobs:
           enable-cache: true
           cache-dependency-glob: packages/github-client/uv.lock
 
+      - name: Install ripgrep
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ripgrep
+
       - name: Install dependencies
         run: uv sync --frozen
 
@@ -258,6 +267,9 @@ jobs:
           enable-cache: true
           cache-dependency-glob: services/sandbox-worker/uv.lock
 
+      - name: Install ripgrep
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ripgrep
+
       - name: Install dependencies
         run: uv sync --frozen
 
@@ -271,4 +283,37 @@ jobs:
         run: uv run mypy .
 
       - name: Run pytest (local bare git repo only)
+        run: uv run pytest -v
+
+  shared-schemas:
+    name: Shared Schemas (lint, types, pytest)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: packages/shared-schemas
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv (Python 3.12)
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: packages/shared-schemas/uv.lock
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Ruff lint
+        run: uv run ruff check .
+
+      - name: Ruff format check
+        run: uv run ruff format --check .
+
+      - name: Mypy strict type check
+        run: uv run mypy .
+
+      - name: Run pytest
         run: uv run pytest -v

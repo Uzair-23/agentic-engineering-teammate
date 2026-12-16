@@ -444,7 +444,7 @@ wheels = [
 [[package]]
 name = "sandbox-worker"
 version = "0.1.0"
-source = { virtual = "." }
+source = { editable = "." }
 dependencies = [
     { name = "github-client" },
     { name = "pydantic" },

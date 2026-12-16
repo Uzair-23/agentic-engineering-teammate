@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import Settings
 from app.db.session import get_db_session
 from app.models import User
+from app.services.task_queue import TaskEnqueuer
 
 DbSession = Annotated[AsyncSession, Depends(get_db_session)]
 
@@ -23,6 +24,11 @@ def get_settings(request: Request) -> Settings:
 def get_redis_client(request: Request) -> Redis:
     """Return shared async Redis client from app state."""
     return cast(Redis, request.app.state.redis_client)
+
+
+def get_task_enqueuer(request: Request) -> TaskEnqueuer:
+    """Return the task queue publisher from app state."""
+    return cast(TaskEnqueuer, request.app.state.task_enqueuer)
 
 
 def require_github_enabled(
@@ -90,5 +96,6 @@ async def get_current_user(request: Request, session: DbSession) -> User:
 CurrentUser = Annotated[User, Depends(get_current_user)]
 AppSettings = Annotated[Settings, Depends(get_settings)]
 RedisClient = Annotated[Redis, Depends(get_redis_client)]
+TaskEnqueuerDep = Annotated[TaskEnqueuer, Depends(get_task_enqueuer)]
 GitHubAppClient = Annotated[GitHubClient, Depends(get_github_client)]
 OptionalGitHubAppClient = Annotated[GitHubClient | None, Depends(get_optional_github_client)]

@@ -1,3 +1,7 @@
+[build-system]
+requires = ["hatchling>=1.25.0,<2.0.0"]
+build-backend = "hatchling.build"
+
 [project]
 name = "sandbox-worker"
 version = "0.1.0"
@@ -17,8 +21,8 @@ dev = [
     "ruff>=0.8.0,<1.0.0",
 ]
 
-[tool.uv]
-package = false
+[tool.hatch.build.targets.wheel]
+packages = ["checkout"]
 
 [tool.uv.sources]
 github-client = { path = "../../packages/github-client", editable = true }

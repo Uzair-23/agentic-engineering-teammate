@@ -13,6 +13,7 @@ from pydantic import PostgresDsn, RedisDsn
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
+from app.api.deps import get_task_enqueuer
 from app.core.config import Settings
 from app.db.session import get_db_session
 from app.main import create_app
@@ -25,6 +26,7 @@ from app.models import (
     TaskStatus,
     User,
 )
+from app.services.task_queue import derive_celery_task_id
 from scripts.seed_dev_data import seed_dev_data
 
 
@@ -224,6 +226,18 @@ async def test_create_task_unknown_repository_returns_404(
         await app.state.db_engine.dispose()
 
 
+class _FakeEnqueuer:
+    def __init__(self) -> None:
+        self.calls: list[tuple[uuid.UUID, uuid.UUID]] = []
+
+    async def enqueue_investigation(self, task_id: uuid.UUID, run_id: uuid.UUID) -> str:
+        self.calls.append((task_id, run_id))
+        return derive_celery_task_id(run_id)
+
+    def close(self) -> None:
+        return None
+
+
 @pytest.mark.asyncio
 async def test_create_task_creates_run_event_and_replays_idempotently(
     api_session: AsyncSession,
@@ -231,6 +245,8 @@ async def test_create_task_creates_run_event_and_replays_idempotently(
     dev_email = f"dev-{uuid.uuid4().hex[:8]}@example.com"
     user, _inst, repos = await _seed_user_repo(api_session, dev_email)
     app = _build_test_app(api_session, dev_email)
+    enqueuer = _FakeEnqueuer()
+    app.dependency_overrides[get_task_enqueuer] = lambda: enqueuer
     transport = httpx.ASGITransport(app=app)
     idem_key = f"idem-{uuid.uuid4().hex}"
     try:
@@ -250,8 +266,8 @@ async def test_create_task_creates_run_event_and_replays_idempotently(
         assert replay_res.status_code == 200
         created_body = first_res.json()
         assert replay_res.json() == created_body
-        assert created_body["status"] == TaskStatus.CREATED.value
-        assert created_body["current_stage"] == "created"
+        assert created_body["status"] == TaskStatus.QUEUED.value
+        assert created_body["current_stage"] == "queued"
         assert created_body["failure_reason"] is None
         assert created_body["created_by"] == str(user.id)
         assert created_body["idempotency_key"] == idem_key
@@ -270,17 +286,21 @@ async def test_create_task_creates_run_event_and_replays_idempotently(
         events = (
             (
                 await api_session.execute(
-                    select(AgentEvent).where(AgentEvent.run_id == run.id),
+                    select(AgentEvent)
+                    .where(AgentEvent.run_id == run.id)
+                    .order_by(AgentEvent.created_at.asc()),
                 )
             )
             .scalars()
             .all()
         )
         assert task_count == 1
-        assert run.status == TaskStatus.CREATED
-        assert len(events) == 1
-        assert events[0].event_type == "task_created"
+        assert run.status == TaskStatus.QUEUED
+        assert len(enqueuer.calls) == 1
+        assert enqueuer.calls[0] == (task_uuid, run.id)
+        assert [event.event_type for event in events] == ["task_created", "task_queued"]
     finally:
+        app.state.task_enqueuer.close()
         await app.state.redis_client.aclose()
         await app.state.db_engine.dispose()
 

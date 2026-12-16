@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import time
 from collections import defaultdict, deque
 from collections.abc import Awaitable, Callable, Mapping
@@ -377,6 +378,7 @@ class SlidingWindowRateLimiter:
         *,
         estimated_tokens: int,
         max_wait_seconds: float,
+        on_wait: Callable[[str, float], Awaitable[None] | None] | None = None,
     ) -> _WindowEntry:
         """Reserve an RPM/TPM slot, waiting up to max_wait_seconds before raising."""
         if estimated_tokens > config.tpm:
@@ -418,6 +420,10 @@ class SlidingWindowRateLimiter:
                         wait_seconds=wait_seconds,
                     )
 
+            if on_wait is not None:
+                maybe_awaitable = on_wait(kind, wait_seconds)
+                if inspect.isawaitable(maybe_awaitable):
+                    await maybe_awaitable
             await self._sleep(wait_seconds)
             waited += wait_seconds
 
@@ -444,6 +450,7 @@ class ProviderRateLimiter:
         *,
         estimated_tokens: int,
         max_wait_seconds: float,
+        on_wait: Callable[[str, float], Awaitable[None] | None] | None = None,
     ) -> QuotaReservation:
         """Verify RPD/TPD and acquire an RPM/TPM slot before sending a provider call."""
         day_key = pacific_date_key(self._now_fn())
@@ -479,6 +486,7 @@ class ProviderRateLimiter:
                 config,
                 estimated_tokens=estimated_tokens,
                 max_wait_seconds=max_wait_seconds,
+                on_wait=on_wait,
             )
         except Exception:
             await self._daily_store.reconcile_tokens(

@@ -1,0 +1,30 @@
+from __future__ import annotations
+
+import os
+
+from celery import Celery
+
+
+def build_celery_app(broker_url: str | None = None) -> Celery:
+    """Create the Celery application configured for durable Redis-backed execution."""
+    resolved_broker = (
+        broker_url
+        or os.environ.get("CELERY_BROKER_URL")
+        or os.environ.get("REDIS_URL")
+        or "redis://127.0.0.1:6379/0"
+    )
+    app = Celery("agent_worker", broker=resolved_broker, include=["worker.tasks"])
+    app.conf.update(
+        task_acks_late=True,
+        task_reject_on_worker_lost=True,
+        worker_prefetch_multiplier=1,
+        task_ignore_result=True,
+        task_serializer="json",
+        accept_content=["json"],
+        result_serializer="json",
+        broker_connection_retry_on_startup=True,
+    )
+    return app
+
+
+celery_app = build_celery_app()

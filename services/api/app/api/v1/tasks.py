@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 from typing import Annotated, NoReturn
 from uuid import UUID
 
+import structlog
 from fastapi import APIRouter, Header, HTTPException, Query, Response, status
 from github_client import (
     GitHubClient,
@@ -21,7 +22,14 @@ from github_client import (
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 
-from app.api.deps import AppSettings, CurrentUser, DbSession, OptionalGitHubAppClient
+from app.api.deps import (
+    AppSettings,
+    CurrentUser,
+    DbSession,
+    OptionalGitHubAppClient,
+    RedisClient,
+    TaskEnqueuerDep,
+)
 from app.core.config import Settings
 from app.models import (
     AgentEvent,
@@ -34,8 +42,10 @@ from app.models import (
 )
 from app.schemas import EventRead, PaginatedResponse, TaskCreate, TaskRead
 from app.services.issue_snapshot import build_issue_snapshot
+from app.services.task_queue import CANCEL_FLAG_TTL_SECONDS, cancel_flag_key
 
 router = APIRouter(prefix="/tasks", tags=["tasks"])
+_LOGGER = structlog.get_logger("api.tasks")
 
 _DEFAULT_RETRY_AFTER_SECONDS = 60
 
@@ -185,6 +195,7 @@ async def create_task(
     response: Response,
     settings: AppSettings,
     github_client: OptionalGitHubAppClient,
+    task_enqueuer: TaskEnqueuerDep,
     idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ) -> TaskRead:
     """Create a durable task, run, snapshot artifact, and events idempotently."""
@@ -366,7 +377,101 @@ async def create_task(
 
     await session.commit()
     await session.refresh(task)
+
+    try:
+        celery_task_id = await task_enqueuer.enqueue_investigation(task.id, run.id)
+    except Exception as exc:
+        _LOGGER.error(
+            "task_enqueue_failed",
+            task_id=str(task.id),
+            run_id=str(run.id),
+            error_type=type(exc).__name__,
+            error=str(exc),
+        )
+    else:
+        task.status = TaskStatus.QUEUED
+        task.current_stage = "queued"
+        run.status = TaskStatus.QUEUED
+        session.add(
+            AgentEvent(
+                run_id=run.id,
+                agent="api",
+                event_type="task_queued",
+                payload={
+                    "task_id": str(task.id),
+                    "run_id": str(run.id),
+                    "celery_task_id": celery_task_id,
+                },
+            )
+        )
+        await session.commit()
+        await session.refresh(task)
+
     response.status_code = status.HTTP_201_CREATED
+    return TaskRead.model_validate(task)
+
+
+@router.post("/{task_id}/cancel", response_model=TaskRead)
+async def cancel_task(
+    task_id: UUID,
+    current_user: CurrentUser,
+    session: DbSession,
+    redis: RedisClient,
+) -> TaskRead:
+    """Signal cancellation for a task via Redis flag and durable DB status."""
+    task = await _get_owned_task(session, task_id, current_user.id)
+    if task.status in {TaskStatus.COMPLETED, TaskStatus.FAILED}:
+        _typed_error(
+            status.HTTP_409_CONFLICT,
+            "task_already_terminal",
+            f"Cannot cancel task in terminal status {task.status.value}",
+        )
+
+    try:
+        await redis.set(cancel_flag_key(task.id), "1", ex=CANCEL_FLAG_TTL_SECONDS)
+    except Exception as exc:
+        _LOGGER.warning(
+            "task_cancel_flag_set_failed",
+            task_id=str(task.id),
+            error_type=type(exc).__name__,
+        )
+
+    if task.status == TaskStatus.CANCELLED:
+        return TaskRead.model_validate(task)
+
+    task.status = TaskStatus.CANCELLED
+    task.failure_reason = "cancelled_by_user"
+
+    latest_run = (
+        await session.execute(
+            select(TaskRun)
+            .where(TaskRun.task_id == task.id)
+            .order_by(TaskRun.created_at.desc(), TaskRun.id.desc())
+            .limit(1),
+        )
+    ).scalar_one_or_none()
+    if latest_run is not None:
+        if latest_run.status not in {
+            TaskStatus.COMPLETED,
+            TaskStatus.FAILED,
+            TaskStatus.CANCELLED,
+        }:
+            latest_run.status = TaskStatus.CANCELLED
+            latest_run.completed_at = datetime.now(UTC)
+        session.add(
+            AgentEvent(
+                run_id=latest_run.id,
+                agent="api",
+                event_type="cancellation_requested",
+                payload={
+                    "task_id": str(task.id),
+                    "stage": task.current_stage,
+                },
+            )
+        )
+
+    await session.commit()
+    await session.refresh(task)
     return TaskRead.model_validate(task)
 
 

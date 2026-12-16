@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from pydantic import (
+    AnyHttpUrl,
     BeforeValidator,
     Field,
+    PostgresDsn,
     RedisDsn,
     SecretStr,
     ValidationError,
@@ -89,9 +92,44 @@ class WorkerSettings(BaseSettings):
     LLM_FALLBACK_INPUT_PRICE_PER_MILLION: OptionalPrice = None
     LLM_FALLBACK_OUTPUT_PRICE_PER_MILLION: OptionalPrice = None
 
+    DATABASE_URL: Annotated[PostgresDsn | None, BeforeValidator(_empty_to_none)] = None
     REDIS_URL: Annotated[RedisDsn | None, BeforeValidator(_empty_to_none)] = None
+    CELERY_BROKER_URL: Annotated[RedisDsn | None, BeforeValidator(_empty_to_none)] = None
+
+    GITHUB_INTEGRATION_ENABLED: bool = False
+    GITHUB_APP_ID: Annotated[int | None, BeforeValidator(_empty_to_none)] = Field(
+        default=None,
+        ge=1,
+    )
+    GITHUB_APP_PRIVATE_KEY_PATH: Annotated[Path | None, BeforeValidator(_empty_to_none)] = None
+    GITHUB_API_BASE_URL: AnyHttpUrl = AnyHttpUrl("https://api.github.com")
+    CHECKOUT_WORKSPACE_ROOT: Path = Path("/workspace")
+    REPO_MAX_SIZE_MB: int = Field(default=50, ge=1)
+    REPO_MAX_FILE_COUNT: int = Field(default=1000, ge=1)
+    CHECKOUT_TIMEOUT_SECONDS: float = Field(default=120.0, gt=0.0)
+
     ENVIRONMENT: Annotated[Environment, BeforeValidator(_normalize_lower)] = "development"
     LOG_LEVEL: Annotated[LogLevel, BeforeValidator(_normalize_upper)] = "INFO"
+
+    def resolved_broker_url(self) -> str:
+        """Return the Celery broker URL (CELERY_BROKER_URL or fallback to REDIS_URL)."""
+        broker = self.CELERY_BROKER_URL or self.REDIS_URL
+        if broker is None:
+            raise ConfigurationError("CELERY_BROKER_URL or REDIS_URL must be configured")
+        return str(broker)
+
+    def require_database_url(self) -> str:
+        """Return validated asyncpg DATABASE_URL or fail fast if unconfigured."""
+        if self.DATABASE_URL is None:
+            raise ConfigurationError("DATABASE_URL must be configured for worker execution")
+        return str(self.DATABASE_URL)
+
+    def postgres_psycopg_dsn(self) -> str:
+        """Return a psycopg-compatible PostgreSQL DSN derived from DATABASE_URL."""
+        raw = self.require_database_url()
+        if raw.startswith("postgresql+asyncpg://"):
+            return "postgresql://" + raw.removeprefix("postgresql+asyncpg://")
+        return raw
 
     @model_validator(mode="after")
     def _validate_provider_keys(self) -> WorkerSettings:

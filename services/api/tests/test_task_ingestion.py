@@ -36,7 +36,7 @@ from pydantic import AnyHttpUrl, PostgresDsn, RedisDsn, SecretStr
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
-from app.api.deps import get_current_user, get_optional_github_client
+from app.api.deps import get_current_user, get_optional_github_client, get_task_enqueuer
 from app.api.v1.tasks import _map_task_github_error
 from app.core.config import ConfigurationError, Settings, load_settings
 from app.db.session import get_db_session
@@ -52,6 +52,7 @@ from app.models import (
     User,
 )
 from app.services.issue_snapshot import build_issue_snapshot
+from app.services.task_queue import derive_celery_task_id
 
 
 class MockTaskGitHubClient:
@@ -355,6 +356,18 @@ def test_map_task_github_error_codes() -> None:
     assert up_exc.value.status_code == 502
 
 
+class _FakeIngestionEnqueuer:
+    def __init__(self) -> None:
+        self.calls: list[tuple[uuid.UUID, uuid.UUID]] = []
+
+    async def enqueue_investigation(self, task_id: uuid.UUID, run_id: uuid.UUID) -> str:
+        self.calls.append((task_id, run_id))
+        return derive_celery_task_id(run_id)
+
+    def close(self) -> None:
+        return None
+
+
 @pytest.mark.asyncio
 async def test_create_task_rejections_replay_and_success_unit(tmp_path: Path) -> None:
     user = User(id=uuid.uuid4(), email="dev-user@example.com")
@@ -394,10 +407,12 @@ async def test_create_task_rejections_replay_and_success_unit(tmp_path: Path) ->
     )
 
     fake_session = FakeTaskSession(repo_row=(repo, installation))
+    fake_enqueuer = _FakeIngestionEnqueuer()
     app = create_app(settings=_make_settings(tmp_path, max_comments=2, max_body_chars=25))
     app.dependency_overrides[get_current_user] = lambda: user
     app.dependency_overrides[get_db_session] = lambda: fake_session
     app.dependency_overrides[get_optional_github_client] = lambda: mock_gh
+    app.dependency_overrides[get_task_enqueuer] = lambda: fake_enqueuer
     transport = httpx.ASGITransport(app=app)
 
     try:
@@ -421,7 +436,12 @@ async def test_create_task_rejections_replay_and_success_unit(tmp_path: Path) ->
             assert artifacts[0].artifact_metadata["untrusted"] is True
             assert artifacts[0].artifact_metadata["body"] == "0123456789012345678901234"
             assert len(artifacts[0].artifact_metadata["comments"]) == 2
-            assert [e.event_type for e in events] == ["task_created", "issue_ingested"]
+            assert [e.event_type for e in events] == [
+                "task_created",
+                "issue_ingested",
+                "task_queued",
+            ]
+            assert ok_body["status"] == TaskStatus.QUEUED.value
 
             # 2. Replay returns existing task WITHOUT calling GitHub again.
             calls_before_replay = len(mock_gh.calls)
@@ -451,6 +471,7 @@ async def test_create_task_rejections_replay_and_success_unit(tmp_path: Path) ->
                 "task_created",
                 "issue_ingested",
                 "repository_language_unknown",
+                "task_queued",
             ]
 
             # 4. Unsupported primary language -> 422 repository_unsupported.
@@ -604,6 +625,8 @@ async def test_create_task_persists_snapshot_and_events_in_postgres(
 
     app.dependency_overrides[get_db_session] = _override_db
     app.dependency_overrides[get_optional_github_client] = lambda: mock_gh
+    pg_enqueuer = _FakeIngestionEnqueuer()
+    app.dependency_overrides[get_task_enqueuer] = lambda: pg_enqueuer
     transport = httpx.ASGITransport(app=app)
 
     try:
@@ -627,7 +650,7 @@ async def test_create_task_persists_snapshot_and_events_in_postgres(
         run = (
             await task_db_session.execute(select(TaskRun).where(TaskRun.task_id == task_id))
         ).scalar_one()
-        assert run.status == TaskStatus.CREATED
+        assert run.status == TaskStatus.QUEUED
 
         artifact = (
             await task_db_session.execute(select(Artifact).where(Artifact.run_id == run.id))
@@ -646,8 +669,13 @@ async def test_create_task_persists_snapshot_and_events_in_postgres(
             .scalars()
             .all()
         )
-        assert [event.event_type for event in events] == ["task_created", "issue_ingested"]
+        assert [event.event_type for event in events] == [
+            "task_created",
+            "issue_ingested",
+            "task_queued",
+        ]
     finally:
+        app.state.task_enqueuer.close()
         if app.state.github_client is not None:
             await app.state.github_client.aclose()
         await app.state.redis_client.aclose()

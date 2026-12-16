@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import random
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from typing import Any
 
 import structlog
 
@@ -59,6 +61,8 @@ class LLMRouter:
         backoff_max_seconds: float = 30.0,
         max_rate_limit_wait_seconds: float | None = None,
         max_structured_retries: int = 1,
+        on_llm_call: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
+        on_rate_limit_wait: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
     ) -> None:
         self._settings = settings
         self._primary = primary_provider
@@ -89,6 +93,8 @@ class LLMRouter:
             else settings.LLM_RATE_LIMIT_MAX_WAIT_SECONDS
         )
         self._max_structured_retries = max_structured_retries
+        self._on_llm_call = on_llm_call
+        self._on_rate_limit_wait = on_rate_limit_wait
 
         self._budget = (
             budget_tracker
@@ -187,6 +193,42 @@ class LLMRouter:
                 status_code=504,
             ) from exc
 
+    async def _emit_rate_limit_wait(
+        self,
+        *,
+        request: LLMRequest,
+        rate_config: ProviderRateConfig,
+        limit_kind: str,
+        wait_seconds: float,
+    ) -> None:
+        if self._on_rate_limit_wait is None:
+            return
+        payload: dict[str, Any] = {
+            "task_id": request.task_id,
+            "run_id": request.run_id,
+            "node": request.node,
+            "provider": rate_config.provider,
+            "model": rate_config.model,
+            "limit_kind": limit_kind,
+            "wait_seconds": round(wait_seconds, 3),
+        }
+        try:
+            maybe_awaitable = self._on_rate_limit_wait(payload)
+            if inspect.isawaitable(maybe_awaitable):
+                await maybe_awaitable
+        except Exception as exc:
+            _LOGGER.warning("rate_limit_observer_failed", error_type=type(exc).__name__)
+
+    async def _emit_llm_call(self, payload: dict[str, Any]) -> None:
+        if self._on_llm_call is None:
+            return
+        try:
+            maybe_awaitable = self._on_llm_call(payload)
+            if inspect.isawaitable(maybe_awaitable):
+                await maybe_awaitable
+        except Exception as exc:
+            _LOGGER.warning("llm_call_observer_failed", error_type=type(exc).__name__)
+
     async def _execute_provider(
         self,
         provider: LLMProvider,
@@ -218,10 +260,20 @@ class LLMRouter:
                 model=rate_config.model,
                 max_completion_tokens=max_completion,
             )
+
+            async def _on_window_wait(kind: str, wait_seconds: float) -> None:
+                await self._emit_rate_limit_wait(
+                    request=request,
+                    rate_config=rate_config,
+                    limit_kind=kind,
+                    wait_seconds=wait_seconds,
+                )
+
             reservation = await self._rate_limiter.acquire(
                 rate_config,
                 estimated_tokens=est_in + out_res,
                 max_wait_seconds=self._max_rate_limit_wait_seconds,
+                on_wait=_on_window_wait,
             )
 
             try:
@@ -253,6 +305,13 @@ class LLMRouter:
                 if delay > self._max_rate_limit_wait_seconds:
                     raise
                 if delay > 0.0:
+                    if err.status_code == 429:
+                        await self._emit_rate_limit_wait(
+                            request=request,
+                            rate_config=rate_config,
+                            limit_kind="rate_limit_backoff",
+                            wait_seconds=delay,
+                        )
                     await self._sleep(delay)
                 transient_attempts += 1
                 stats.retries += 1
@@ -341,6 +400,24 @@ class LLMRouter:
                 fallback_used=fallback_used,
                 outcome=outcome,
             )
+            await self._emit_llm_call(
+                {
+                    "task_id": request.task_id,
+                    "run_id": request.run_id,
+                    "node": request.node,
+                    "provider": active_provider,
+                    "model": active_model,
+                    "input_tokens": stats.input_tokens,
+                    "output_tokens": stats.output_tokens,
+                    "reasoning_tokens": stats.reasoning_tokens,
+                    "total_tokens": stats.input_tokens + stats.output_tokens,
+                    "latency_ms": latency_ms,
+                    "retries": stats.retries,
+                    "estimated_cost": estimated_cost,
+                    "fallback_used": fallback_used,
+                    "outcome": outcome,
+                }
+            )
 
 
 def create_router(
@@ -351,6 +428,8 @@ def create_router(
     fallback_factory: Callable[[], LLMProvider] | None = None,
     sleep: Callable[[float], Awaitable[None]] | None = None,
     clock: Callable[[], float] | None = None,
+    on_llm_call: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
+    on_rate_limit_wait: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
 ) -> LLMRouter:
     """Build an LLMRouter with lazy fallback construction gated by LLM_FALLBACK_ENABLED."""
     resolved_primary = (
@@ -368,4 +447,6 @@ def create_router(
         daily_quota_store=daily_quota_store,
         sleep=sleep,
         clock=clock,
+        on_llm_call=on_llm_call,
+        on_rate_limit_wait=on_rate_limit_wait,
     )

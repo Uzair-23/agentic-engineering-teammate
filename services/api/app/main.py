@@ -14,6 +14,7 @@ from app.core.config import Settings, load_settings
 from app.core.logging import configure_logging
 from app.core.middleware import RequestIdMiddleware
 from app.db.session import create_async_engine_from_settings, create_session_factory
+from app.services.task_queue import CeleryTaskEnqueuer
 
 
 def _build_github_client(settings: Settings) -> GitHubClient | None:
@@ -43,6 +44,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         socket_timeout=2.0,
     )
     github_client = _build_github_client(resolved_settings)
+    task_enqueuer = CeleryTaskEnqueuer(str(resolved_settings.REDIS_URL))
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -51,6 +53,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         finally:
             if github_client is not None:
                 await github_client.aclose()
+            task_enqueuer.close()
             await redis_client.aclose()
             await engine.dispose()
 
@@ -64,6 +67,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.db_session_factory = session_factory
     app.state.redis_client = redis_client
     app.state.github_client = github_client
+    app.state.task_enqueuer = task_enqueuer
 
     app.add_middleware(
         CORSMiddleware,
