@@ -39,6 +39,7 @@ async def _run_smoke() -> None:
         response_schema=SmokeStatus,
         max_output_tokens=64,
         temperature=0.0,
+        reasoning_effort="low",
     )
 
     response = await router.generate(request)

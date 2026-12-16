@@ -10,15 +10,15 @@ import structlog
 
 from core.config import WorkerSettings
 from llm.base import LLMProvider, LLMRequest, LLMResponse
-from llm.budget import TaskTokenBudget
+from llm.budget import TaskTokenBudget, estimate_input_tokens
 from llm.errors import (
     BudgetExceededError,
     PermanentProviderError,
     RateLimitExceededError,
+    RequestTooLargeError,
     StructuredOutputError,
     TransientProviderError,
 )
-from llm.gemini import GeminiProvider
 from llm.groq import GroqProvider
 from llm.rate_limit import (
     DailyQuotaStore,
@@ -93,7 +93,10 @@ class LLMRouter:
         self._budget = (
             budget_tracker
             if budget_tracker is not None
-            else TaskTokenBudget(settings.TASK_TOKEN_BUDGET)
+            else TaskTokenBudget(
+                settings.TASK_TOKEN_BUDGET,
+                default_max_output_tokens=settings.LLM_PRIMARY_MAX_COMPLETION_TOKENS,
+            )
         )
         if rate_limiter is not None:
             self._rate_limiter = rate_limiter
@@ -110,6 +113,7 @@ class LLMRouter:
             rpm=settings.LLM_PRIMARY_RPM,
             rpd=settings.LLM_PRIMARY_RPD,
             tpm=settings.LLM_PRIMARY_TPM,
+            tpd=settings.LLM_PRIMARY_TPD,
         )
         self._fallback_config = ProviderRateConfig(
             provider=settings.LLM_FALLBACK_PROVIDER,
@@ -117,6 +121,7 @@ class LLMRouter:
             rpm=settings.LLM_FALLBACK_RPM,
             rpd=settings.LLM_FALLBACK_RPD,
             tpm=settings.LLM_FALLBACK_TPM,
+            tpd=settings.LLM_FALLBACK_TPD,
         )
 
     @property
@@ -126,6 +131,16 @@ class LLMRouter:
     @property
     def fallback_provider(self) -> LLMProvider | None:
         return self._fallback
+
+    def _effective_max_completion_tokens(self, request: LLMRequest, *, is_fallback: bool) -> int:
+        cap = (
+            self._settings.LLM_FALLBACK_MAX_COMPLETION_TOKENS
+            if is_fallback
+            else self._settings.LLM_PRIMARY_MAX_COMPLETION_TOKENS
+        )
+        if request.max_output_tokens is None:
+            return cap
+        return min(request.max_output_tokens, cap)
 
     def _compute_backoff_delay(self, attempt: int, retry_after: float | None) -> float:
         cap = min(self._backoff_max_seconds, self._backoff_base_seconds * (2**attempt))
@@ -178,18 +193,32 @@ class LLMRouter:
         rate_config: ProviderRateConfig,
         request: LLMRequest,
         stats: _CallStats,
+        *,
+        is_fallback: bool,
     ) -> LLMResponse:
-        """Run one provider with budget, rate limits, transient retries, and 1 schema retry."""
+        """Run one provider with request cap, budgets, rate limits, retries, and 1 schema retry."""
         transient_attempts = 0
         structured_attempts = 0
+        max_completion = self._effective_max_completion_tokens(request, is_fallback=is_fallback)
 
         while True:
+            est_in = estimate_input_tokens(request)
+            if est_in + max_completion > self._settings.LLM_MAX_REQUEST_TOKENS:
+                raise RequestTooLargeError(
+                    rate_config.provider,
+                    rate_config.model,
+                    estimated_input_tokens=est_in,
+                    max_completion_tokens=max_completion,
+                    max_request_tokens=self._settings.LLM_MAX_REQUEST_TOKENS,
+                )
+
             est_in, out_res = self._budget.check_available(
                 request,
                 provider=rate_config.provider,
                 model=rate_config.model,
+                max_completion_tokens=max_completion,
             )
-            window_entry = await self._rate_limiter.acquire(
+            reservation = await self._rate_limiter.acquire(
                 rate_config,
                 estimated_tokens=est_in + out_res,
                 max_wait_seconds=self._max_rate_limit_wait_seconds,
@@ -203,10 +232,10 @@ class LLMRouter:
                     stats.output_tokens += err.usage.output_tokens
                     stats.reasoning_tokens += err.usage.reasoning_tokens
                     self._budget.record_usage(request.task_id, err.usage)
-                    self._rate_limiter.reconcile_tokens(window_entry, err.usage.total_tokens)
+                    await self._rate_limiter.reconcile_tokens(reservation, err.usage.total_tokens)
                 else:
                     self._budget.record_usage(request.task_id, None, fallback_tokens=est_in)
-                    self._rate_limiter.reconcile_tokens(window_entry, est_in)
+                    await self._rate_limiter.reconcile_tokens(reservation, est_in)
 
                 if structured_attempts < self._max_structured_retries:
                     structured_attempts += 1
@@ -214,7 +243,10 @@ class LLMRouter:
                     continue
                 raise
             except TransientProviderError as err:
-                self._rate_limiter.reconcile_tokens(window_entry, est_in)
+                reconciled = 0 if err.status_code == 429 else est_in
+                await self._rate_limiter.reconcile_tokens(reservation, reconciled)
+                if err.rate_limit_headers:
+                    self._rate_limiter.sync_from_headers(rate_config, err.rate_limit_headers)
                 if err.is_daily_quota or transient_attempts >= self._max_transient_retries:
                     raise
                 delay = self._compute_backoff_delay(transient_attempts, err.retry_after)
@@ -225,15 +257,22 @@ class LLMRouter:
                 transient_attempts += 1
                 stats.retries += 1
                 continue
-            except (PermanentProviderError, BudgetExceededError, RateLimitExceededError):
-                self._rate_limiter.reconcile_tokens(window_entry, 0)
+            except (
+                PermanentProviderError,
+                BudgetExceededError,
+                RateLimitExceededError,
+                RequestTooLargeError,
+            ):
+                await self._rate_limiter.reconcile_tokens(reservation, 0)
                 raise
 
             stats.input_tokens += response.usage.input_tokens
             stats.output_tokens += response.usage.output_tokens
             stats.reasoning_tokens += response.usage.reasoning_tokens
             self._budget.record_usage(request.task_id, response.usage)
-            self._rate_limiter.reconcile_tokens(window_entry, response.usage.total_tokens)
+            await self._rate_limiter.reconcile_tokens(reservation, response.usage.total_tokens)
+            if response.rate_limit_headers:
+                self._rate_limiter.sync_from_headers(rate_config, response.rate_limit_headers)
             return response
 
     def _prepare_fallback_request(self, request: LLMRequest) -> LLMRequest:
@@ -259,6 +298,7 @@ class LLMRouter:
                     self._primary_config,
                     request,
                     stats,
+                    is_fallback=False,
                 )
             except TransientProviderError:
                 if not self._settings.LLM_FALLBACK_ENABLED or self._fallback is None:
@@ -273,6 +313,7 @@ class LLMRouter:
                     self._fallback_config,
                     fallback_request,
                     stats,
+                    is_fallback=True,
                 )
         except Exception as exc:
             outcome = type(exc).__name__
@@ -313,10 +354,12 @@ def create_router(
 ) -> LLMRouter:
     """Build an LLMRouter with lazy fallback construction gated by LLM_FALLBACK_ENABLED."""
     resolved_primary = (
-        primary_provider if primary_provider is not None else GeminiProvider(settings)
+        primary_provider if primary_provider is not None else GroqProvider(settings, role="primary")
     )
     resolved_fallback_factory = (
-        fallback_factory if fallback_factory is not None else (lambda: GroqProvider(settings))
+        fallback_factory
+        if fallback_factory is not None
+        else (lambda: GroqProvider(settings, role="fallback"))
     )
     return LLMRouter(
         settings,

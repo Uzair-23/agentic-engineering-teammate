@@ -73,6 +73,40 @@ def extract_ratelimit_remaining(headers: Any) -> dict[str, str]:
     return remaining
 
 
+def extract_ratelimit_headers(headers: Any) -> dict[str, str]:
+    """Extract lowercase x-ratelimit-* and retry-after headers when present."""
+    if headers is None or not hasattr(headers, "items"):
+        return {}
+    collected: dict[str, str] = {}
+    for key, value in headers.items():
+        lowered = str(key).lower()
+        if lowered.startswith("x-ratelimit-") or lowered == "retry-after":
+            collected[lowered] = str(value)
+    return collected
+
+
+def _enforce_strict_schema_node(node: Any) -> Any:
+    if isinstance(node, list):
+        return [_enforce_strict_schema_node(item) for item in node]
+    if not isinstance(node, dict):
+        return node
+
+    updated: dict[str, Any] = {k: _enforce_strict_schema_node(v) for k, v in node.items()}
+    if updated.get("type") == "object" or "properties" in updated:
+        updated["additionalProperties"] = False
+        props = updated.get("properties")
+        if isinstance(props, dict):
+            updated["required"] = list(props.keys())
+    return updated
+
+
+def build_strict_json_schema(schema: type[BaseModel]) -> dict[str, Any]:
+    """Convert a Pydantic model JSON schema into a strict-mode-compatible dict."""
+    raw = schema.model_json_schema()
+    result = _enforce_strict_schema_node(raw)
+    return dict(result)
+
+
 def sanitize_error_detail(exc: Exception, secret: str) -> str:
     """Format a concise exception summary while scrubbing any configured API key."""
     detail = f"{type(exc).__name__}: {exc}"
@@ -90,7 +124,7 @@ def classify_permanent_category(status_code: int | None, detail: str) -> Permane
         "model" in lowered and ("not found" in lowered or "unsupported" in lowered)
     ):
         return "unsupported_model"
-    if status_code == 400 or "invalid" in lowered:
+    if status_code in {400, 413} or "invalid" in lowered:
         return "invalid_request"
     return "other"
 

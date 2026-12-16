@@ -1,8 +1,10 @@
 from __future__ import annotations
 
-from typing import Protocol
+from typing import Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field
+
+ReasoningEffort = Literal["low", "medium", "high"]
 
 
 class LLMUsage(BaseModel):
@@ -27,6 +29,7 @@ class LLMRequest(BaseModel):
     response_schema: type[BaseModel] | None = None
     max_output_tokens: int | None = Field(default=None, gt=0)
     temperature: float = Field(default=0.0, ge=0.0, le=2.0)
+    reasoning_effort: ReasoningEffort = "medium"
 
 
 class LLMResponse(BaseModel):
@@ -41,6 +44,7 @@ class LLMResponse(BaseModel):
     provider: str
     model: str
     finish_reason: str | None = None
+    rate_limit_headers: dict[str, str] = Field(default_factory=dict)
 
 
 class LLMProvider(Protocol):

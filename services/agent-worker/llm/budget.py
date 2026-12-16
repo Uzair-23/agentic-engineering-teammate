@@ -39,14 +39,20 @@ class TaskTokenBudget:
     def remaining_tokens(self, task_id: str) -> int:
         return max(0, self._task_budget - self.used_tokens(task_id))
 
-    def estimate_request_tokens(self, request: LLMRequest) -> tuple[int, int]:
+    def estimate_request_tokens(
+        self,
+        request: LLMRequest,
+        *,
+        max_completion_tokens: int | None = None,
+    ) -> tuple[int, int]:
         """Return (estimated_input_tokens, output_token_reservation)."""
         estimated_input = estimate_input_tokens(request)
-        output_reservation = (
-            request.max_output_tokens
-            if request.max_output_tokens is not None
-            else self._default_max_output_tokens
-        )
+        if max_completion_tokens is not None:
+            output_reservation = max_completion_tokens
+        elif request.max_output_tokens is not None:
+            output_reservation = request.max_output_tokens
+        else:
+            output_reservation = self._default_max_output_tokens
         return estimated_input, output_reservation
 
     def check_available(
@@ -55,9 +61,13 @@ class TaskTokenBudget:
         *,
         provider: str,
         model: str,
+        max_completion_tokens: int | None = None,
     ) -> tuple[int, int]:
         """Validate remaining task budget before invoking a provider."""
-        estimated_input, output_reservation = self.estimate_request_tokens(request)
+        estimated_input, output_reservation = self.estimate_request_tokens(
+            request,
+            max_completion_tokens=max_completion_tokens,
+        )
         requested = estimated_input + output_reservation
         used = self.used_tokens(request.task_id)
         if used + requested > self._task_budget:

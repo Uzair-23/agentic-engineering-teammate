@@ -14,7 +14,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 Environment = Literal["development", "test", "staging", "production"]
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
-PrimaryProvider = Literal["gemini"]
+PrimaryProvider = Literal["groq"]
 FallbackProvider = Literal["groq"]
 
 
@@ -59,14 +59,15 @@ class WorkerSettings(BaseSettings):
         extra="ignore",
     )
 
-    GEMINI_API_KEY: SecretStr
-    GROQ_API_KEY: SecretStr | None = None
+    GROQ_API_KEY: SecretStr
 
     LLM_PRIMARY_PROVIDER: Annotated[PrimaryProvider, BeforeValidator(_normalize_lower)]
     LLM_PRIMARY_MODEL: NonEmptyStr
     LLM_PRIMARY_RPM: int = Field(gt=0)
     LLM_PRIMARY_RPD: int = Field(gt=0)
     LLM_PRIMARY_TPM: int = Field(gt=0)
+    LLM_PRIMARY_TPD: int = Field(gt=0)
+    LLM_PRIMARY_MAX_COMPLETION_TOKENS: int = Field(default=2000, gt=0)
 
     LLM_FALLBACK_PROVIDER: Annotated[FallbackProvider, BeforeValidator(_normalize_lower)]
     LLM_FALLBACK_MODEL: NonEmptyStr
@@ -77,6 +78,7 @@ class WorkerSettings(BaseSettings):
     LLM_FALLBACK_TPD: int = Field(gt=0)
     LLM_FALLBACK_MAX_COMPLETION_TOKENS: int = Field(default=2000, gt=0)
 
+    LLM_MAX_REQUEST_TOKENS: int = Field(default=6000, gt=0)
     TASK_TOKEN_BUDGET: int = Field(gt=0)
     LLM_REQUEST_TIMEOUT_SECONDS: float = Field(gt=0.0)
     LLM_RATE_LIMIT_MAX_WAIT_SECONDS: float = Field(default=65.0, ge=0.0)
@@ -93,18 +95,16 @@ class WorkerSettings(BaseSettings):
 
     @model_validator(mode="after")
     def _validate_provider_keys(self) -> WorkerSettings:
-        if not self.GEMINI_API_KEY.get_secret_value().strip():
-            raise ValueError("GEMINI_API_KEY must not be empty")
-        if self.LLM_FALLBACK_ENABLED and self.LLM_FALLBACK_PROVIDER == "groq":
-            groq_key = (
-                self.GROQ_API_KEY.get_secret_value().strip()
-                if self.GROQ_API_KEY is not None
-                else ""
+        if not self.GROQ_API_KEY.get_secret_value().strip():
+            raise ValueError("GROQ_API_KEY must not be empty")
+        if self.LLM_PRIMARY_MAX_COMPLETION_TOKENS > self.LLM_PRIMARY_TPM // 2:
+            raise ValueError(
+                "LLM_PRIMARY_MAX_COMPLETION_TOKENS must be at most half of LLM_PRIMARY_TPM",
             )
-            if not groq_key:
-                raise ValueError(
-                    "GROQ_API_KEY must be set when LLM_FALLBACK_ENABLED is true",
-                )
+        if self.LLM_PRIMARY_MAX_COMPLETION_TOKENS >= self.LLM_MAX_REQUEST_TOKENS:
+            raise ValueError(
+                "LLM_PRIMARY_MAX_COMPLETION_TOKENS must be less than LLM_MAX_REQUEST_TOKENS",
+            )
         if self.LLM_FALLBACK_MAX_COMPLETION_TOKENS > self.LLM_FALLBACK_TPM // 2:
             raise ValueError(
                 "LLM_FALLBACK_MAX_COMPLETION_TOKENS must be at most half of LLM_FALLBACK_TPM",

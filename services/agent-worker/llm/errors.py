@@ -6,7 +6,7 @@ if TYPE_CHECKING:
     from llm.base import LLMUsage
 
 PermanentErrorCategory = Literal["auth", "invalid_request", "unsupported_model", "other"]
-RateLimitKind = Literal["rpd_exhausted", "rpm_window", "tpm_window"]
+RateLimitKind = Literal["rpd_exhausted", "tpd_exhausted", "rpm_window", "tpm_window"]
 
 
 class LLMProviderError(RuntimeError):
@@ -31,10 +31,12 @@ class TransientProviderError(LLMProviderError):
         retry_after: float | None = None,
         status_code: int | None = None,
         is_daily_quota: bool = False,
+        rate_limit_headers: dict[str, str] | None = None,
     ) -> None:
         self.retry_after = retry_after
         self.status_code = status_code
         self.is_daily_quota = is_daily_quota
+        self.rate_limit_headers: dict[str, str] = dict(rate_limit_headers or {})
         super().__init__(provider, model, detail)
 
 
@@ -95,6 +97,33 @@ class BudgetExceededError(LLMProviderError):
             (
                 f"Task '{task_id}' token budget exceeded: "
                 f"used={used_tokens} + requested={requested_tokens} > budget={budget}"
+            ),
+        )
+
+
+class RequestTooLargeError(LLMProviderError):
+    """Raised locally before calling a provider when estimated request tokens exceed cap."""
+
+    def __init__(
+        self,
+        provider: str,
+        model: str,
+        *,
+        estimated_input_tokens: int,
+        max_completion_tokens: int,
+        max_request_tokens: int,
+    ) -> None:
+        self.estimated_input_tokens = estimated_input_tokens
+        self.max_completion_tokens = max_completion_tokens
+        self.estimated_total_tokens = estimated_input_tokens + max_completion_tokens
+        self.max_request_tokens = max_request_tokens
+        super().__init__(
+            provider,
+            model,
+            (
+                f"Estimated request tokens ({self.estimated_total_tokens} = "
+                f"input {estimated_input_tokens} + max_completion {max_completion_tokens}) "
+                f"exceed LLM_MAX_REQUEST_TOKENS ({max_request_tokens})"
             ),
         )
 

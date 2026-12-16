@@ -1,18 +1,19 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import time
-from typing import Any
+from typing import Any, Literal
 
 import groq
 import httpx
 import structlog
+from pydantic import BaseModel
 
 from core.config import WorkerSettings
 from llm._utils import (
+    build_strict_json_schema,
     classify_permanent_category,
-    extract_ratelimit_remaining,
+    extract_ratelimit_headers,
     extract_retry_after,
     parse_structured_output,
     sanitize_error_detail,
@@ -25,6 +26,14 @@ from llm.errors import (
 )
 
 _LOGGER = structlog.get_logger("agent_worker.llm.groq")
+
+# Groq models that support strict token-level constrained decoding for json_schema.
+STRICT_JSON_SCHEMA_MODELS: frozenset[str] = frozenset(
+    {
+        "openai/gpt-oss-120b",
+        "openai/gpt-oss-20b",
+    }
+)
 
 
 def _extract_groq_usage(parsed: Any) -> LLMUsage:
@@ -75,29 +84,41 @@ def _extract_text(parsed: Any) -> str:
 
 
 class GroqProvider:
-    """Groq fallback adapter using the official AsyncGroq SDK (chat.completions)."""
+    """Groq adapter using the official AsyncGroq SDK (chat.completions)."""
 
-    def __init__(self, settings: WorkerSettings, *, client: Any | None = None) -> None:
-        if not settings.LLM_FALLBACK_ENABLED:
-            raise PermanentProviderError(
-                settings.LLM_FALLBACK_PROVIDER,
-                settings.LLM_FALLBACK_MODEL,
-                "GroqProvider cannot be instantiated while LLM_FALLBACK_ENABLED is false",
-                category="other",
-            )
-        api_key = settings.GROQ_API_KEY.get_secret_value().strip() if settings.GROQ_API_KEY else ""
+    def __init__(
+        self,
+        settings: WorkerSettings,
+        *,
+        role: Literal["primary", "fallback"] = "primary",
+        client: Any | None = None,
+    ) -> None:
+        if role == "fallback":
+            if not settings.LLM_FALLBACK_ENABLED:
+                raise PermanentProviderError(
+                    settings.LLM_FALLBACK_PROVIDER,
+                    settings.LLM_FALLBACK_MODEL,
+                    "GroqProvider fallback requires LLM_FALLBACK_ENABLED=true",
+                    category="other",
+                )
+            self._provider = settings.LLM_FALLBACK_PROVIDER
+            self._model = settings.LLM_FALLBACK_MODEL
+            self._max_completion_tokens = settings.LLM_FALLBACK_MAX_COMPLETION_TOKENS
+        else:
+            self._provider = settings.LLM_PRIMARY_PROVIDER
+            self._model = settings.LLM_PRIMARY_MODEL
+            self._max_completion_tokens = settings.LLM_PRIMARY_MAX_COMPLETION_TOKENS
+
+        api_key = settings.GROQ_API_KEY.get_secret_value().strip()
         if not api_key:
             raise PermanentProviderError(
-                settings.LLM_FALLBACK_PROVIDER,
-                settings.LLM_FALLBACK_MODEL,
+                self._provider,
+                self._model,
                 "GROQ_API_KEY must be set when GroqProvider is instantiated",
                 category="auth",
             )
 
-        self._provider = settings.LLM_FALLBACK_PROVIDER
-        self._model = settings.LLM_FALLBACK_MODEL
         self._timeout_seconds = settings.LLM_REQUEST_TIMEOUT_SECONDS
-        self._max_completion_tokens = settings.LLM_FALLBACK_MAX_COMPLETION_TOKENS
         self._api_key = api_key
         self._client: Any = (
             client
@@ -115,25 +136,29 @@ class GroqProvider:
         return min(requested, self._max_completion_tokens)
 
     def _build_messages(self, request: LLMRequest) -> list[dict[str, str]]:
-        system_content = request.system_message
-        if request.response_schema is not None:
-            schema_json = json.dumps(request.response_schema.model_json_schema())
-            system_content = (
-                f"{system_content}\n\n"
-                f"Return ONLY valid JSON matching schema {request.response_schema.__name__}: "
-                f"{schema_json}"
-            )
         return [
-            {"role": "system", "content": system_content},
+            {"role": "system", "content": request.system_message},
             {"role": "user", "content": request.user_message},
         ]
+
+    def _build_response_format(self, schema: type[BaseModel]) -> dict[str, Any]:
+        is_strict = self._model in STRICT_JSON_SCHEMA_MODELS
+        schema_dict = build_strict_json_schema(schema) if is_strict else schema.model_json_schema()
+        return {
+            "type": "json_schema",
+            "json_schema": {
+                "name": schema.__name__,
+                "strict": is_strict,
+                "schema": schema_dict,
+            },
+        }
 
     def _map_error(self, exc: Exception) -> tuple[LLMProviderError, dict[str, str]]:
         if isinstance(exc, LLMProviderError):
             return exc, {}
 
         response = getattr(exc, "response", None)
-        remaining_headers = extract_ratelimit_remaining(getattr(response, "headers", None))
+        rate_headers = extract_ratelimit_headers(getattr(response, "headers", None))
         detail = sanitize_error_detail(exc, self._api_key)
 
         if isinstance(exc, (TimeoutError, groq.APITimeoutError, httpx.TimeoutException)):
@@ -143,18 +168,37 @@ class GroqProvider:
                     self._model,
                     f"Request timed out after {self._timeout_seconds}s",
                     status_code=504,
+                    rate_limit_headers=rate_headers,
                 ),
-                remaining_headers,
+                rate_headers,
             )
         if isinstance(exc, (groq.APIConnectionError, httpx.ConnectError, ConnectionError, OSError)):
             return (
-                TransientProviderError(self._provider, self._model, detail),
-                remaining_headers,
+                TransientProviderError(
+                    self._provider,
+                    self._model,
+                    detail,
+                    rate_limit_headers=rate_headers,
+                ),
+                rate_headers,
             )
 
         status_code_raw = getattr(exc, "status_code", None) or getattr(exc, "code", None)
         status_code = int(status_code_raw) if isinstance(status_code_raw, int) else None
         retry_after = extract_retry_after(exc)
+
+        # HTTP 413 from Groq means a single payload exceeds TPM cap; permanent for this request.
+        if status_code == 413:
+            return (
+                PermanentProviderError(
+                    self._provider,
+                    self._model,
+                    detail,
+                    category="invalid_request",
+                    status_code=413,
+                ),
+                rate_headers,
+            )
 
         if isinstance(exc, groq.RateLimitError) or status_code == 429:
             lowered = detail.lower()
@@ -170,8 +214,9 @@ class GroqProvider:
                     retry_after=retry_after,
                     status_code=429,
                     is_daily_quota=is_daily,
+                    rate_limit_headers=rate_headers,
                 ),
-                remaining_headers,
+                rate_headers,
             )
 
         if isinstance(exc, groq.InternalServerError) or (
@@ -184,8 +229,9 @@ class GroqProvider:
                     detail,
                     retry_after=retry_after,
                     status_code=status_code,
+                    rate_limit_headers=rate_headers,
                 ),
-                remaining_headers,
+                rate_headers,
             )
 
         if isinstance(
@@ -206,7 +252,7 @@ class GroqProvider:
                     category=classify_permanent_category(status_code, detail),
                     status_code=status_code,
                 ),
-                remaining_headers,
+                rate_headers,
             )
 
         return (
@@ -217,7 +263,7 @@ class GroqProvider:
                 category="other",
                 status_code=status_code,
             ),
-            remaining_headers,
+            rate_headers,
         )
 
     async def generate(self, request: LLMRequest) -> LLMResponse:
@@ -231,11 +277,14 @@ class GroqProvider:
             "messages": messages,
             "temperature": request.temperature,
             "max_completion_tokens": max_completion_tokens,
+            "reasoning_effort": request.reasoning_effort,
+            # Exclude reasoning text from the response; never store chain-of-thought text.
+            "include_reasoning": False,
         }
         if request.response_schema is not None:
-            create_kwargs["response_format"] = {"type": "json_object"}
+            create_kwargs["response_format"] = self._build_response_format(request.response_schema)
 
-        remaining_headers: dict[str, str] = {}
+        rate_headers: dict[str, str] = {}
         try:
             completions = self._client.chat.completions
             if hasattr(completions, "with_raw_response"):
@@ -243,7 +292,7 @@ class GroqProvider:
                     completions.with_raw_response.create(**create_kwargs),
                     timeout=self._timeout_seconds,
                 )
-                remaining_headers = extract_ratelimit_remaining(
+                rate_headers = extract_ratelimit_headers(
                     getattr(raw_response, "headers", None),
                 )
                 parsed_response = raw_response.parse()
@@ -269,7 +318,7 @@ class GroqProvider:
             )
         except Exception as exc:
             mapped, err_headers = self._map_error(exc)
-            headers_to_log = err_headers or remaining_headers
+            headers_to_log = err_headers or rate_headers
             latency_ms = round((time.perf_counter() - started_at) * 1000.0, 2)
             _LOGGER.warning(
                 "llm_call_failed",
@@ -281,10 +330,11 @@ class GroqProvider:
                 system_chars=len(request.system_message),
                 user_chars=len(request.user_message),
                 max_completion_tokens=max_completion_tokens,
+                reasoning_effort=request.reasoning_effort,
                 latency_ms=latency_ms,
                 error_type=type(mapped).__name__,
                 status_code=getattr(mapped, "status_code", None),
-                ratelimit_remaining=headers_to_log,
+                ratelimit_headers=headers_to_log,
             )
             raise mapped from exc
 
@@ -300,6 +350,7 @@ class GroqProvider:
             user_chars=len(request.user_message),
             output_chars=len(raw_text),
             max_completion_tokens=max_completion_tokens,
+            reasoning_effort=request.reasoning_effort,
             structured=request.response_schema is not None,
             input_tokens=usage.input_tokens,
             output_tokens=usage.output_tokens,
@@ -307,7 +358,7 @@ class GroqProvider:
             total_tokens=usage.total_tokens,
             latency_ms=latency_ms,
             finish_reason=finish_reason,
-            ratelimit_remaining=remaining_headers,
+            ratelimit_headers=rate_headers,
         )
         return LLMResponse(
             text=raw_text,
@@ -317,4 +368,5 @@ class GroqProvider:
             provider=self._provider,
             model=self._model,
             finish_reason=finish_reason,
+            rate_limit_headers=rate_headers,
         )

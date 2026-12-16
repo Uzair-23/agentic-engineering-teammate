@@ -129,6 +129,25 @@ jobs:
       ENVIRONMENT: test
       LOG_LEVEL: INFO
       REDIS_URL: redis://127.0.0.1:6379/0
+      GROQ_API_KEY: ci-placeholder-groq-key
+      LLM_PRIMARY_PROVIDER: groq
+      LLM_PRIMARY_MODEL: openai/gpt-oss-120b
+      LLM_PRIMARY_RPM: "30"
+      LLM_PRIMARY_RPD: "1000"
+      LLM_PRIMARY_TPM: "8000"
+      LLM_PRIMARY_TPD: "200000"
+      LLM_PRIMARY_MAX_COMPLETION_TOKENS: "2000"
+      LLM_FALLBACK_PROVIDER: groq
+      LLM_FALLBACK_MODEL: openai/gpt-oss-20b
+      LLM_FALLBACK_ENABLED: "false"
+      LLM_FALLBACK_RPM: "30"
+      LLM_FALLBACK_RPD: "1000"
+      LLM_FALLBACK_TPM: "8000"
+      LLM_FALLBACK_TPD: "200000"
+      LLM_FALLBACK_MAX_COMPLETION_TOKENS: "2000"
+      LLM_MAX_REQUEST_TOKENS: "6000"
+      TASK_TOKEN_BUDGET: "30000"
+      LLM_REQUEST_TIMEOUT_SECONDS: "60"
 
     steps:
       - name: Checkout repository

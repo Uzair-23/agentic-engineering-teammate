@@ -10,7 +10,7 @@ import structlog
 from pydantic import BaseModel, SecretStr
 
 from core.config import WorkerSettings
-from llm.base import LLMProvider, LLMRequest
+from llm.base import LLMProvider, LLMRequest, ReasoningEffort
 from llm.errors import (
     PermanentProviderError,
     StructuredOutputError,
@@ -22,30 +22,35 @@ from llm.groq import GroqProvider
 class SamplePlan(BaseModel):
     objective: str
     step_count: int
+    note: str | None = None
 
 
 def _make_settings(
     *,
-    fallback_enabled: bool = True,
+    primary_model: str = "openai/gpt-oss-120b",
+    fallback_enabled: bool = False,
+    fallback_model: str = "openai/gpt-oss-20b",
     max_completion_tokens: int = 2000,
     timeout_seconds: float = 60.0,
 ) -> WorkerSettings:
     return WorkerSettings(
-        GEMINI_API_KEY=SecretStr("super-secret-gemini-key"),
-        GROQ_API_KEY=SecretStr("super-secret-groq-key") if fallback_enabled else None,
-        LLM_PRIMARY_PROVIDER="gemini",
-        LLM_PRIMARY_MODEL="gemini-configured",
-        LLM_PRIMARY_RPM=5,
-        LLM_PRIMARY_RPD=20,
-        LLM_PRIMARY_TPM=250000,
+        GROQ_API_KEY=SecretStr("super-secret-groq-key"),
+        LLM_PRIMARY_PROVIDER="groq",
+        LLM_PRIMARY_MODEL=primary_model,
+        LLM_PRIMARY_RPM=30,
+        LLM_PRIMARY_RPD=1000,
+        LLM_PRIMARY_TPM=8000,
+        LLM_PRIMARY_TPD=200000,
+        LLM_PRIMARY_MAX_COMPLETION_TOKENS=max_completion_tokens,
         LLM_FALLBACK_PROVIDER="groq",
-        LLM_FALLBACK_MODEL="groq-configured-model",
+        LLM_FALLBACK_MODEL=fallback_model,
         LLM_FALLBACK_ENABLED=fallback_enabled,
         LLM_FALLBACK_RPM=30,
         LLM_FALLBACK_RPD=1000,
         LLM_FALLBACK_TPM=8000,
         LLM_FALLBACK_TPD=200000,
         LLM_FALLBACK_MAX_COMPLETION_TOKENS=max_completion_tokens,
+        LLM_MAX_REQUEST_TOKENS=6000,
         TASK_TOKEN_BUDGET=30000,
         LLM_REQUEST_TIMEOUT_SECONDS=timeout_seconds,
     )
@@ -63,7 +68,7 @@ def _make_raw_response(
     parsed = SimpleNamespace(
         choices=[
             SimpleNamespace(
-                message=SimpleNamespace(content=text),
+                message=SimpleNamespace(content=text, reasoning="INTERNAL_CHAIN_OF_THOUGHT"),
                 finish_reason="stop",
             )
         ],
@@ -103,6 +108,7 @@ def _make_request(
     *,
     max_output_tokens: int | None = 5000,
     response_schema: type[BaseModel] | None = None,
+    reasoning_effort: ReasoningEffort = "medium",
 ) -> LLMRequest:
     return LLMRequest(
         task_id="task-1",
@@ -113,51 +119,64 @@ def _make_request(
         response_schema=response_schema,
         max_output_tokens=max_output_tokens,
         temperature=0.0,
+        reasoning_effort=reasoning_effort,
     )
 
 
-def test_groq_provider_refuses_instantiation_when_fallback_disabled() -> None:
+def test_groq_primary_instantiates_when_fallback_disabled_and_fallback_refuses() -> None:
     settings = _make_settings(fallback_enabled=False)
+    primary = GroqProvider(settings, role="primary", client=_make_mock_client())
+    assert isinstance(primary, GroqProvider)
 
     with pytest.raises(PermanentProviderError):
-        GroqProvider(settings)
+        GroqProvider(settings, role="fallback")
 
 
 @pytest.mark.asyncio
-async def test_groq_provider_enforces_cap_reasoning_tokens_and_logs_ratelimit() -> None:
-    raw_resp = _make_raw_response(text="Fallback answer")
+async def test_groq_primary_enforces_cap_reasoning_params_and_no_reasoning_text() -> None:
+    raw_resp = _make_raw_response(text="Primary answer")
     mock_client = _make_mock_client(raw_response=raw_resp)
     provider: LLMProvider = GroqProvider(
-        _make_settings(fallback_enabled=True, max_completion_tokens=2000),
+        _make_settings(max_completion_tokens=2000),
+        role="primary",
         client=mock_client,
     )
 
     with structlog.testing.capture_logs() as logs:
-        res = await provider.generate(_make_request(max_output_tokens=5000))
+        res = await provider.generate(
+            _make_request(max_output_tokens=5000, reasoning_effort="high")
+        )
 
-    assert res.text == "Fallback answer"
+    assert res.text == "Primary answer"
     assert res.provider == "groq"
-    assert res.model == "groq-configured-model"
+    assert res.model == "openai/gpt-oss-120b"
     assert res.usage.input_tokens == 150
     assert res.usage.output_tokens == 420
     assert res.usage.reasoning_tokens == 300
     assert res.usage.total_tokens == 570
+    assert res.rate_limit_headers == {
+        "x-ratelimit-remaining-requests": "29",
+        "x-ratelimit-remaining-tokens": "6400",
+        "x-ratelimit-reset-tokens": "9.5s",
+    }
 
     call_kwargs = mock_client.chat.completions.with_raw_response.create.call_args.kwargs
-    assert call_kwargs["model"] == "groq-configured-model"
+    assert call_kwargs["model"] == "openai/gpt-oss-120b"
     assert call_kwargs["max_completion_tokens"] == 2000
+    assert call_kwargs["reasoning_effort"] == "high"
+    assert call_kwargs["include_reasoning"] is False
+    assert "reasoning_format" not in call_kwargs
 
     completed = [entry for entry in logs if entry.get("event") == "llm_call_completed"][0]
     assert completed["reasoning_tokens"] == 300
-    assert completed["ratelimit_remaining"] == {
-        "x-ratelimit-remaining-requests": "29",
-        "x-ratelimit-remaining-tokens": "6400",
-    }
+    assert completed["reasoning_effort"] == "high"
     serialized = repr(logs)
     assert "CONFIDENTIAL_SYSTEM_PROMPT" not in serialized
     assert "CONFIDENTIAL_USER_PROMPT" not in serialized
-    assert "Fallback answer" not in serialized
+    assert "Primary answer" not in serialized
+    assert "INTERNAL_CHAIN_OF_THOUGHT" not in serialized
     assert "super-secret-groq-key" not in serialized
+    assert "INTERNAL_CHAIN_OF_THOUGHT" not in repr(res)
 
 
 @pytest.mark.asyncio
@@ -179,15 +198,45 @@ async def test_groq_provider_accounts_for_separate_reasoning_tokens() -> None:
 
 
 @pytest.mark.asyncio
-async def test_groq_provider_structured_output_and_validation_error() -> None:
+async def test_groq_provider_uses_json_schema_strict_mode_and_validates_locally() -> None:
     ok_resp = _make_raw_response(
-        text='```json\n{"objective": "Patch bug", "step_count": 2}\n```',
+        text='{"objective": "Patch bug", "step_count": 2, "note": null}',
     )
-    ok_provider = GroqProvider(_make_settings(), client=_make_mock_client(raw_response=ok_resp))
+    mock_client = _make_mock_client(raw_response=ok_resp)
+    ok_provider = GroqProvider(
+        _make_settings(primary_model="openai/gpt-oss-120b"),
+        client=mock_client,
+    )
+
     ok_res = await ok_provider.generate(_make_request(response_schema=SamplePlan))
     assert isinstance(ok_res.parsed, SamplePlan)
     assert ok_res.parsed.step_count == 2
 
+    call_kwargs = mock_client.chat.completions.with_raw_response.create.call_args.kwargs
+    resp_fmt = call_kwargs["response_format"]
+    assert resp_fmt["type"] == "json_schema"
+    assert resp_fmt["json_schema"]["name"] == "SamplePlan"
+    assert resp_fmt["json_schema"]["strict"] is True
+    assert resp_fmt["json_schema"]["schema"]["additionalProperties"] is False
+    assert set(resp_fmt["json_schema"]["schema"]["required"]) == {
+        "objective",
+        "step_count",
+        "note",
+    }
+
+    # Non-strict model sets strict=False
+    best_effort_client = _make_mock_client(raw_response=ok_resp)
+    best_effort_provider = GroqProvider(
+        _make_settings(primary_model="llama-3.3-70b-versatile"),
+        client=best_effort_client,
+    )
+    await best_effort_provider.generate(_make_request(response_schema=SamplePlan))
+    be_fmt = best_effort_client.chat.completions.with_raw_response.create.call_args.kwargs[
+        "response_format"
+    ]
+    assert be_fmt["json_schema"]["strict"] is False
+
+    # Always validates locally with Pydantic
     bad_resp = _make_raw_response(
         text='{"objective": "Missing count"}',
         prompt_tokens=90,
@@ -204,14 +253,28 @@ async def test_groq_provider_structured_output_and_validation_error() -> None:
 
 
 @pytest.mark.asyncio
-async def test_groq_provider_maps_429_retry_after_and_permanent_errors() -> None:
+async def test_groq_provider_maps_413_429_and_permanent_errors() -> None:
     req = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+
+    resp_413 = httpx.Response(413, request=req)
+    err_413 = groq.APIStatusError(
+        "Request too large for TPM",
+        response=resp_413,
+        body={"error": {"message": "Request too large"}},
+    )
+    provider_413 = GroqProvider(_make_settings(), client=_make_mock_client(side_effect=err_413))
+    with pytest.raises(PermanentProviderError) as exc_413:
+        await provider_413.generate(_make_request())
+    assert exc_413.value.status_code == 413
+    assert exc_413.value.category == "invalid_request"
+
     resp_429 = httpx.Response(
         429,
         headers={
             "Retry-After": "14.5",
             "x-ratelimit-remaining-requests": "29",
             "x-ratelimit-remaining-tokens": "0",
+            "x-ratelimit-reset-tokens": "14.5s",
         },
         request=req,
     )
@@ -226,11 +289,14 @@ async def test_groq_provider_maps_429_retry_after_and_permanent_errors() -> None
         await provider_429.generate(_make_request())
     assert exc_429.value.status_code == 429
     assert exc_429.value.retry_after == 14.5
-    failed_log = [entry for entry in logs if entry.get("event") == "llm_call_failed"][0]
-    assert failed_log["ratelimit_remaining"] == {
+    assert exc_429.value.rate_limit_headers == {
+        "retry-after": "14.5",
         "x-ratelimit-remaining-requests": "29",
         "x-ratelimit-remaining-tokens": "0",
+        "x-ratelimit-reset-tokens": "14.5s",
     }
+    failed_log = [entry for entry in logs if entry.get("event") == "llm_call_failed"][0]
+    assert failed_log["ratelimit_headers"]["x-ratelimit-remaining-tokens"] == "0"
 
     resp_401 = httpx.Response(401, request=req)
     err_401 = groq.AuthenticationError(

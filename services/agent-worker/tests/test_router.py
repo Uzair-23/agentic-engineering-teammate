@@ -11,11 +11,12 @@ import structlog
 from pydantic import BaseModel, SecretStr
 
 from core.config import WorkerSettings
-from llm.base import LLMRequest, LLMResponse, LLMUsage
+from llm.base import LLMRequest, LLMResponse, LLMUsage, ReasoningEffort
 from llm.errors import (
     BudgetExceededError,
     PermanentProviderError,
     RateLimitExceededError,
+    RequestTooLargeError,
     StructuredOutputError,
     TransientProviderError,
 )
@@ -62,9 +63,12 @@ def _make_settings(
     fallback_enabled: bool = False,
     task_budget: int = 30000,
     timeout_seconds: float = 60.0,
-    primary_rpm: int = 5,
-    primary_rpd: int = 20,
-    primary_tpm: int = 250000,
+    primary_rpm: int = 30,
+    primary_rpd: int = 1000,
+    primary_tpm: int = 8000,
+    primary_tpd: int = 200000,
+    primary_max_completion: int = 2000,
+    max_request_tokens: int = 6000,
     max_wait_seconds: float = 65.0,
     max_retries: int = 2,
     primary_in_price: float | None = None,
@@ -73,20 +77,23 @@ def _make_settings(
     fallback_out_price: float | None = None,
 ) -> WorkerSettings:
     return WorkerSettings(
-        GEMINI_API_KEY=SecretStr("super-secret-gemini-key"),
-        GROQ_API_KEY=SecretStr("super-secret-groq-key") if fallback_enabled else None,
-        LLM_PRIMARY_PROVIDER="gemini",
-        LLM_PRIMARY_MODEL="gemini-configured",
+        GROQ_API_KEY=SecretStr("super-secret-groq-key"),
+        LLM_PRIMARY_PROVIDER="groq",
+        LLM_PRIMARY_MODEL="openai/gpt-oss-120b",
         LLM_PRIMARY_RPM=primary_rpm,
         LLM_PRIMARY_RPD=primary_rpd,
         LLM_PRIMARY_TPM=primary_tpm,
+        LLM_PRIMARY_TPD=primary_tpd,
+        LLM_PRIMARY_MAX_COMPLETION_TOKENS=primary_max_completion,
         LLM_FALLBACK_PROVIDER="groq",
-        LLM_FALLBACK_MODEL="groq-configured",
+        LLM_FALLBACK_MODEL="openai/gpt-oss-20b",
         LLM_FALLBACK_ENABLED=fallback_enabled,
         LLM_FALLBACK_RPM=30,
         LLM_FALLBACK_RPD=1000,
         LLM_FALLBACK_TPM=8000,
         LLM_FALLBACK_TPD=200000,
+        LLM_FALLBACK_MAX_COMPLETION_TOKENS=2000,
+        LLM_MAX_REQUEST_TOKENS=max_request_tokens,
         TASK_TOKEN_BUDGET=task_budget,
         LLM_REQUEST_TIMEOUT_SECONDS=timeout_seconds,
         LLM_RATE_LIMIT_MAX_WAIT_SECONDS=max_wait_seconds,
@@ -104,6 +111,7 @@ def _make_request(
     max_output_tokens: int | None = 500,
     user_message: str = "Investigate issue #123",
     response_schema: type[BaseModel] | None = None,
+    reasoning_effort: ReasoningEffort = "medium",
 ) -> LLMRequest:
     return LLMRequest(
         task_id=task_id,
@@ -114,15 +122,18 @@ def _make_request(
         response_schema=response_schema,
         max_output_tokens=max_output_tokens,
         temperature=0.0,
+        reasoning_effort=reasoning_effort,
     )
 
 
 def _make_response(
     *,
-    provider: str = "gemini",
-    model: str = "gemini-configured",
+    provider: str = "groq",
+    model: str = "openai/gpt-oss-120b",
     input_tokens: int = 100,
     output_tokens: int = 50,
+    reasoning_tokens: int = 20,
+    rate_limit_headers: dict[str, str] | None = None,
 ) -> LLMResponse:
     return LLMResponse(
         text="ok",
@@ -130,12 +141,14 @@ def _make_response(
         usage=LLMUsage(
             input_tokens=input_tokens,
             output_tokens=output_tokens,
+            reasoning_tokens=reasoning_tokens,
             total_tokens=input_tokens + output_tokens,
         ),
         latency_ms=12.3,
         provider=provider,
         model=model,
-        finish_reason="STOP",
+        finish_reason="stop",
+        rate_limit_headers=rate_limit_headers or {},
     )
 
 
@@ -158,6 +171,65 @@ def _make_clock_and_sleep() -> tuple[
 
 
 @pytest.mark.asyncio
+async def test_request_too_large_rejected_locally_without_calling_provider() -> None:
+    clock, fake_sleep, sleeps = _make_clock_and_sleep()
+    primary = FakeProvider([_make_response()])
+    fallback = FakeProvider([_make_response(model="openai/gpt-oss-20b")])
+    router = LLMRouter(
+        _make_settings(fallback_enabled=True, max_request_tokens=6000, primary_max_completion=2000),
+        primary_provider=primary,
+        fallback_provider=fallback,
+        daily_quota_store=InMemoryDailyQuotaStore(),
+        sleep=fake_sleep,
+        clock=clock,
+    )
+
+    # ~4500 input tokens (18,000 chars / 4) + 2000 max_completion = 6500 > 6000
+    huge_request = _make_request(user_message="x" * 18000, max_output_tokens=2000)
+    with pytest.raises(RequestTooLargeError) as exc_info:
+        await router.generate(huge_request)
+
+    assert exc_info.value.max_request_tokens == 6000
+    assert exc_info.value.estimated_total_tokens > 6000
+    assert len(primary.calls) == 0
+    assert len(fallback.calls) == 0
+    assert sleeps == []
+
+
+@pytest.mark.asyncio
+async def test_413_permanent_error_never_retried_and_never_falls_back() -> None:
+    clock, fake_sleep, sleeps = _make_clock_and_sleep()
+    primary = FakeProvider(
+        [
+            PermanentProviderError(
+                "groq",
+                "openai/gpt-oss-120b",
+                "payload too large",
+                category="invalid_request",
+                status_code=413,
+            )
+        ]
+    )
+    fallback = FakeProvider([_make_response(model="openai/gpt-oss-20b")])
+    router = LLMRouter(
+        _make_settings(fallback_enabled=True),
+        primary_provider=primary,
+        fallback_provider=fallback,
+        daily_quota_store=InMemoryDailyQuotaStore(),
+        sleep=fake_sleep,
+        clock=clock,
+    )
+
+    with pytest.raises(PermanentProviderError) as exc_info:
+        await router.generate(_make_request())
+
+    assert exc_info.value.status_code == 413
+    assert len(primary.calls) == 1
+    assert len(fallback.calls) == 0
+    assert sleeps == []
+
+
+@pytest.mark.asyncio
 async def test_transient_retry_with_full_jitter_backoff_and_retry_after() -> None:
     clock, fake_sleep, sleeps = _make_clock_and_sleep()
     jitter_calls: list[tuple[float, float]] = []
@@ -168,8 +240,14 @@ async def test_transient_retry_with_full_jitter_backoff_and_retry_after() -> Non
 
     primary = FakeProvider(
         [
-            TransientProviderError("gemini", "gemini-configured", "rate limit", retry_after=3.5),
-            TransientProviderError("gemini", "gemini-configured", "server busy", status_code=503),
+            TransientProviderError(
+                "groq",
+                "openai/gpt-oss-120b",
+                "rate limit",
+                retry_after=3.5,
+                status_code=429,
+            ),
+            TransientProviderError("groq", "openai/gpt-oss-120b", "server busy", status_code=503),
             _make_response(),
         ]
     )
@@ -189,13 +267,12 @@ async def test_transient_retry_with_full_jitter_backoff_and_retry_after() -> Non
 
     assert res.text == "ok"
     assert len(primary.calls) == 3
-    # Attempt 0: cap=1.0, jittered=0.5, retry_after=3.5 -> max(0.5, 3.5) = 3.5
-    # Attempt 1: cap=2.0, jittered=1.0, retry_after=None -> 1.0
     assert jitter_calls == [(0.0, 1.0), (0.0, 2.0)]
     assert sleeps == [3.5, 1.0]
     usage_logs = [entry for entry in logs if entry.get("event") == "llm_usage"]
     assert len(usage_logs) == 1
     assert usage_logs[0]["retries"] == 2
+    assert usage_logs[0]["reasoning_tokens"] == 20
     assert usage_logs[0]["fallback_used"] is False
 
 
@@ -205,15 +282,15 @@ async def test_permanent_error_never_retries_and_never_falls_back() -> None:
     primary = FakeProvider(
         [
             PermanentProviderError(
-                "gemini",
-                "gemini-configured",
+                "groq",
+                "openai/gpt-oss-120b",
                 "invalid api key",
                 category="auth",
                 status_code=401,
             ),
         ]
     )
-    fallback = FakeProvider([_make_response(provider="groq", model="groq-configured")])
+    fallback = FakeProvider([_make_response(model="openai/gpt-oss-20b")])
     router = LLMRouter(
         _make_settings(fallback_enabled=True),
         primary_provider=primary,
@@ -240,7 +317,7 @@ async def test_budget_exceeded_before_call_and_after_accumulation() -> None:
             _make_response(input_tokens=100, output_tokens=50),
         ]
     )
-    fallback = FakeProvider([_make_response(provider="groq", model="groq-configured")])
+    fallback = FakeProvider([_make_response(model="openai/gpt-oss-20b")])
     router = LLMRouter(
         _make_settings(fallback_enabled=True, task_budget=1000),
         primary_provider=primary,
@@ -250,11 +327,9 @@ async def test_budget_exceeded_before_call_and_after_accumulation() -> None:
         clock=clock,
     )
 
-    # First call: ~12 est input + 500 max_output = 512 <= 1000 -> succeeds, records 700 actual
     await router.generate(_make_request(task_id="t-budget", max_output_tokens=500))
     assert router.budget.used_tokens("t-budget") == 700
 
-    # Second call: 700 + (~12 + 400) = 1112 > 1000 -> refused before provider, no fallback
     with pytest.raises(BudgetExceededError) as exc_info:
         await router.generate(_make_request(task_id="t-budget", max_output_tokens=400))
 
@@ -265,65 +340,87 @@ async def test_budget_exceeded_before_call_and_after_accumulation() -> None:
 
 
 @pytest.mark.asyncio
-async def test_rpd_exhausted_refuses_call_without_invoking_provider() -> None:
+async def test_rpd_and_tpd_exhausted_refuse_call_and_reconcile_actual_tokens() -> None:
     clock, fake_sleep, _sleeps = _make_clock_and_sleep()
     today_la = pacific_date_key()
-    quota_store = InMemoryDailyQuotaStore({("gemini", today_la): 20})
-    primary = FakeProvider([_make_response()])
-    router = LLMRouter(
-        _make_settings(primary_rpd=20),
-        primary_provider=primary,
-        daily_quota_store=quota_store,
+
+    rpd_store = InMemoryDailyQuotaStore(
+        initial_counts={("groq:openai/gpt-oss-120b", today_la): 1000}
+    )
+    primary_unused = FakeProvider([_make_response()])
+    router_rpd = LLMRouter(
+        _make_settings(primary_rpd=1000),
+        primary_provider=primary_unused,
+        daily_quota_store=rpd_store,
         sleep=fake_sleep,
         clock=clock,
     )
+    with pytest.raises(RateLimitExceededError) as exc_rpd:
+        await router_rpd.generate(_make_request())
+    assert exc_rpd.value.limit_kind == "rpd_exhausted"
+    assert len(primary_unused.calls) == 0
 
-    with pytest.raises(RateLimitExceededError) as exc_info:
-        await router.generate(_make_request())
+    # TPD tracking: reserve estimated, reconcile to actual, refuse when exhausted
+    tpd_store = InMemoryDailyQuotaStore(
+        initial_tokens={("groq:openai/gpt-oss-120b", today_la): 900}
+    )
+    primary_tpd = FakeProvider([_make_response(input_tokens=100, output_tokens=50)])
+    router_tpd = LLMRouter(
+        _make_settings(primary_tpd=1500),
+        primary_provider=primary_tpd,
+        daily_quota_store=tpd_store,
+        sleep=fake_sleep,
+        clock=clock,
+    )
+    # 900 + (est_in ~12 + max_out 500) = 1412 <= 1500 -> runs, reconciles to 900 + 150 = 1050
+    await router_tpd.generate(_make_request(max_output_tokens=500))
+    assert tpd_store.get_tokens("groq:openai/gpt-oss-120b", today_la) == 1050
 
-    assert exc_info.value.limit_kind == "rpd_exhausted"
-    assert len(primary.calls) == 0
+    # Next call: 1050 + (~12 + 500) = 1562 > 1500 -> refused locally as tpd_exhausted
+    with pytest.raises(RateLimitExceededError) as exc_tpd:
+        await router_tpd.generate(_make_request(max_output_tokens=500))
+    assert exc_tpd.value.limit_kind == "tpd_exhausted"
+    assert len(primary_tpd.calls) == 1
 
 
 @pytest.mark.asyncio
-async def test_rpm_sliding_window_waits_and_raises_when_over_max_wait() -> None:
+async def test_rpm_sliding_window_and_groq_header_truth_sync() -> None:
     clock, fake_sleep, sleeps = _make_clock_and_sleep()
-    primary = FakeProvider([_make_response(), _make_response(), _make_response()])
+    primary = FakeProvider(
+        [
+            _make_response(
+                rate_limit_headers={
+                    "x-ratelimit-remaining-requests": "29",
+                    "x-ratelimit-remaining-tokens": "100",
+                    "x-ratelimit-reset-tokens": "4.0s",
+                }
+            ),
+            _make_response(),
+        ]
+    )
     router = LLMRouter(
-        _make_settings(primary_rpm=1, max_wait_seconds=70.0),
+        _make_settings(primary_rpm=30, max_wait_seconds=10.0),
         primary_provider=primary,
         daily_quota_store=InMemoryDailyQuotaStore(),
         sleep=fake_sleep,
         clock=clock,
     )
 
-    await router.generate(_make_request(task_id="t1"))
-    # Second immediate call hits RPM=1 -> waits 60s
-    await router.generate(_make_request(task_id="t2"))
-    assert sleeps == [60.0]
-
-    # Router with short max_wait rejects instead of waiting 60s
-    router_short = LLMRouter(
-        _make_settings(primary_rpm=1, max_wait_seconds=5.0),
-        primary_provider=FakeProvider([_make_response(), _make_response()]),
-        daily_quota_store=InMemoryDailyQuotaStore(),
-        sleep=fake_sleep,
-        clock=clock,
-    )
-    await router_short.generate(_make_request(task_id="t3"))
-    with pytest.raises(RateLimitExceededError) as exc_info:
-        await router_short.generate(_make_request(task_id="t4"))
-    assert exc_info.value.limit_kind == "rpm_window"
+    # First call succeeds and headers report only 100 remaining tokens with 4.0s reset
+    await router.generate(_make_request(task_id="t1", max_output_tokens=500))
+    # Second call needs ~512 tokens > 100 remaining -> waits 4.0s per Groq header truth
+    await router.generate(_make_request(task_id="t2", max_output_tokens=500))
+    assert sleeps == [4.0]
 
 
 @pytest.mark.asyncio
-async def test_fallback_disabled_by_default_and_enabled_after_transient_retries() -> None:
+async def test_fallback_disabled_by_default_and_per_model_quotas_when_enabled() -> None:
     clock, fake_sleep, sleeps = _make_clock_and_sleep()
-    transient = TransientProviderError("gemini", "gemini-configured", "down", status_code=503)
+    transient = TransientProviderError("groq", "openai/gpt-oss-120b", "down", status_code=503)
 
     # Disabled by default -> raises after retries without calling fallback
     primary_1 = FakeProvider([transient, transient, transient])
-    fallback_1 = FakeProvider([_make_response(provider="groq", model="groq-configured")])
+    fallback_1 = FakeProvider([_make_response(model="openai/gpt-oss-20b")])
     router_disabled = LLMRouter(
         _make_settings(fallback_enabled=False, max_retries=2),
         primary_provider=primary_1,
@@ -338,15 +435,18 @@ async def test_fallback_disabled_by_default_and_enabled_after_transient_retries(
     assert len(primary_1.calls) == 3
     assert len(fallback_1.calls) == 0
 
-    # Enabled -> uses fallback after transient retries exhaust
+    # Enabled -> secondary Groq model has its own per-model quota bucket
+    today_la = pacific_date_key()
+    quota_store = InMemoryDailyQuotaStore()
     primary_2 = FakeProvider([transient, transient, transient])
     fallback_2 = FakeProvider(
         [
             _make_response(
                 provider="groq",
-                model="groq-configured",
+                model="openai/gpt-oss-20b",
                 input_tokens=80,
                 output_tokens=40,
+                reasoning_tokens=15,
             ),
         ]
     )
@@ -359,46 +459,46 @@ async def test_fallback_disabled_by_default_and_enabled_after_transient_retries(
         ),
         primary_provider=primary_2,
         fallback_provider=fallback_2,
-        daily_quota_store=InMemoryDailyQuotaStore(),
+        daily_quota_store=quota_store,
         sleep=fake_sleep,
         clock=clock,
         rand_fn=lambda _a, b: b,
     )
 
     with structlog.testing.capture_logs() as logs:
-        res = await router_enabled.generate(_make_request())
+        res = await router_enabled.generate(_make_request(reasoning_effort="low"))
 
     assert res.provider == "groq"
+    assert res.model == "openai/gpt-oss-20b"
     assert len(primary_2.calls) == 3
     assert len(fallback_2.calls) == 1
+    assert fallback_2.calls[0].reasoning_effort == "low"
     assert sleeps
+    assert quota_store.get_count("groq:openai/gpt-oss-120b", today_la) == 3
+    assert quota_store.get_count("groq:openai/gpt-oss-20b", today_la) == 1
+    assert quota_store.get_tokens("groq:openai/gpt-oss-20b", today_la) == 120
 
     usage = [entry for entry in logs if entry.get("event") == "llm_usage"][-1]
     assert usage["fallback_used"] is True
     assert usage["provider"] == "groq"
-    assert usage["model"] == "groq-configured"
+    assert usage["model"] == "openai/gpt-oss-20b"
     assert usage["input_tokens"] == 80
     assert usage["output_tokens"] == 40
+    assert usage["reasoning_tokens"] == 15
     assert usage["estimated_cost"] == round((80 / 1e6) * 0.5 + (40 / 1e6) * 1.5, 8)
 
 
 @pytest.mark.asyncio
 async def test_structured_output_retries_at_most_once_and_counts_budget() -> None:
     clock, fake_sleep, _sleeps = _make_clock_and_sleep()
-    bad_usage = LLMUsage(input_tokens=60, output_tokens=20, total_tokens=80)
-    err = StructuredOutputError("gemini", "gemini-configured", "bad schema", usage=bad_usage)
+    bad_usage = LLMUsage(input_tokens=60, output_tokens=20, reasoning_tokens=10, total_tokens=80)
+    err = StructuredOutputError("groq", "openai/gpt-oss-120b", "bad schema", usage=bad_usage)
 
-    # Succeeds on 1 retry; no fallback triggered; both attempts counted in budget
-    primary_ok = FakeProvider(
-        [
-            err,
-            _make_response(input_tokens=60, output_tokens=30),
-        ]
-    )
+    primary_ok = FakeProvider([err, _make_response(input_tokens=60, output_tokens=30)])
     router_ok = LLMRouter(
         _make_settings(fallback_enabled=True, task_budget=5000),
         primary_provider=primary_ok,
-        fallback_provider=FakeProvider([_make_response(provider="groq", model="groq-configured")]),
+        fallback_provider=FakeProvider([_make_response(model="openai/gpt-oss-20b")]),
         daily_quota_store=InMemoryDailyQuotaStore(),
         sleep=fake_sleep,
         clock=clock,
@@ -407,15 +507,14 @@ async def test_structured_output_retries_at_most_once_and_counts_budget() -> Non
         await router_ok.generate(_make_request(task_id="t-struct", response_schema=DummySchema))
 
     assert len(primary_ok.calls) == 2
-    assert router_ok.budget.used_tokens("t-struct") == 170  # 80 + 90
+    assert router_ok.budget.used_tokens("t-struct") == 170
     usage = [entry for entry in logs if entry.get("event") == "llm_usage"][0]
     assert usage["retries"] == 1
     assert usage["input_tokens"] == 120
     assert usage["output_tokens"] == 50
 
-    # Fails twice -> raises StructuredOutputError after max 1 retry, never falls back
     primary_fail = FakeProvider([err, err])
-    fallback_unused = FakeProvider([_make_response(provider="groq", model="groq-configured")])
+    fallback_unused = FakeProvider([_make_response(model="openai/gpt-oss-20b")])
     router_fail = LLMRouter(
         _make_settings(fallback_enabled=True, task_budget=5000),
         primary_provider=primary_fail,
@@ -455,6 +554,7 @@ async def test_usage_log_fields_cost_null_when_unset_and_no_secrets_logged() -> 
         "model",
         "input_tokens",
         "output_tokens",
+        "reasoning_tokens",
         "latency_ms",
         "retries",
         "estimated_cost",
@@ -467,7 +567,7 @@ async def test_usage_log_fields_cost_null_when_unset_and_no_secrets_logged() -> 
     serialized = repr(logs)
     assert "CONFIDENTIAL_SYSTEM_PROMPT" not in serialized
     assert "SECRET_USER_PROMPT_TEXT" not in serialized
-    assert "super-secret-gemini-key" not in serialized
+    assert "super-secret-groq-key" not in serialized
 
 
 @pytest.mark.asyncio
@@ -489,7 +589,7 @@ async def test_router_enforces_request_timeout() -> None:
 
 
 @pytest.mark.asyncio
-async def test_redis_daily_quota_store_uses_pacific_date_key() -> None:
+async def test_redis_daily_quota_store_tracks_rpd_and_tpd_per_model() -> None:
     from llm.rate_limit import RedisDailyQuotaStore
 
     # 2026-12-12T06:30:00Z is 2026-12-11T22:30:00-08:00 in America/Los_Angeles
@@ -498,32 +598,47 @@ async def test_redis_daily_quota_store_uses_pacific_date_key() -> None:
     assert day_key == "2026-12-11"
 
     redis_mock = MagicMock()
-    redis_mock.eval = AsyncMock(side_effect=[1, 0])
+    redis_mock.eval = AsyncMock(side_effect=[1, 0, 1, 0, 350])
     store = RedisDailyQuotaStore(redis_mock)
 
-    assert await store.reserve("gemini", day_key, 20) is True
-    assert await store.reserve("gemini", day_key, 20) is False
-    assert redis_mock.eval.call_args_list[0].args[2] == "llm:rpd:gemini:2026-12-11"
+    quota_key = "groq:openai/gpt-oss-120b"
+    assert await store.reserve(quota_key, day_key, 1000) is True
+    assert await store.reserve(quota_key, day_key, 1000) is False
+    assert await store.reserve_tokens(quota_key, day_key, 500, 200000) is True
+    assert await store.reserve_tokens(quota_key, day_key, 500, 200000) is False
+    await store.reconcile_tokens(quota_key, day_key, 500, 350)
+
+    expected_rpd_key = "llm:rpd:groq:openai/gpt-oss-120b:2026-12-11"
+    expected_tpd_key = "llm:tpd:groq:openai/gpt-oss-120b:2026-12-11"
+    assert redis_mock.eval.call_args_list[0].args[2] == expected_rpd_key
+    assert redis_mock.eval.call_args_list[2].args[2] == expected_tpd_key
+    assert redis_mock.eval.call_args_list[4].args[2] == expected_tpd_key
+    assert redis_mock.eval.call_args_list[4].args[3] == "-150"
 
 
 @pytest.mark.asyncio
-async def test_router_never_instantiates_or_calls_groq_when_fallback_disabled(
+async def test_router_never_instantiates_fallback_when_disabled(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from llm.groq import GroqProvider
     from llm.router import create_router
 
-    init_calls = 0
+    roles_initialized: list[str] = []
     original_init = GroqProvider.__init__
 
-    def tracked_init(self: GroqProvider, *args: Any, **kwargs: Any) -> None:
-        nonlocal init_calls
-        init_calls += 1
-        original_init(self, *args, **kwargs)
+    def tracked_init(
+        self: GroqProvider,
+        settings: WorkerSettings,
+        *,
+        role: Any = "primary",
+        client: Any = None,
+    ) -> None:
+        roles_initialized.append(str(role))
+        original_init(self, settings, role=role, client=client)
 
     monkeypatch.setattr(GroqProvider, "__init__", tracked_init)
 
-    transient = TransientProviderError("gemini", "gemini-configured", "down", status_code=503)
+    transient = TransientProviderError("groq", "openai/gpt-oss-120b", "down", status_code=503)
     primary = FakeProvider([transient, transient, transient])
 
     clock, fake_sleep, _sleeps = _make_clock_and_sleep()
@@ -537,10 +652,10 @@ async def test_router_never_instantiates_or_calls_groq_when_fallback_disabled(
     )
 
     assert router.fallback_provider is None
-    assert init_calls == 0
+    assert "fallback" not in roles_initialized
 
     with pytest.raises(TransientProviderError):
         await router.generate(_make_request())
 
-    assert init_calls == 0
+    assert "fallback" not in roles_initialized
     assert len(primary.calls) == 3

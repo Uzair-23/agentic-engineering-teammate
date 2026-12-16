@@ -11,7 +11,7 @@ An AI software-engineering teammate that takes a well-scoped GitHub issue, inves
 - `apps/web/` — Next.js (TypeScript strict, App Router, Tailwind CSS) dashboard (`/`, `/repositories`, `/repositories/[id]`, `/tasks`)
 - `packages/github-client/` — Framework-free read-only GitHub App & REST API client (`httpx`, `PyJWT[crypto]`, `pydantic`)
 - `services/api/` — FastAPI application, SQLAlchemy 2.0 async models, Alembic migrations, `/health`, `/ready`, and `/api/v1` endpoints (see [services/api/README.md](services/api/README.md))
-- `services/agent-worker/` — Validated `LLM_*` settings and shared `LLMRouter` (`llm/router.py`) with Gemini `generateContent` adapter and disabled-by-default Groq fallback adapter
+- `services/agent-worker/` — Validated `LLM_*` settings and shared `LLMRouter` (`llm/router.py`) with Groq `chat.completions` primary adapter and disabled-by-default secondary Groq fallback adapter
 - `services/sandbox-worker/` — Isolated shallow-checkout prototype (`checkout/` module and `python -m checkout` CLI under Compose `tools` profile)
 - `infra/docker/` — Non-root Dockerfiles for `api`, `web`, and `sandbox-worker`
 - `.github/workflows/ci.yml` — Offline CI checks for `api`, `agent-worker`, `github-client`, `sandbox-worker`, and `web`
@@ -36,7 +36,7 @@ cp .env.example .env
 ```
 
 Key variables in `.env`:
-- **LLM:** `GEMINI_API_KEY`, `LLM_PRIMARY_PROVIDER=gemini`, `LLM_PRIMARY_MODEL`, `LLM_FALLBACK_ENABLED=false` (keep disabled until evaluation passes)
+- **LLM:** `GROQ_API_KEY`, `LLM_PRIMARY_PROVIDER=groq`, `LLM_PRIMARY_MODEL=openai/gpt-oss-120b`, `LLM_MAX_REQUEST_TOKENS=6000`, `LLM_FALLBACK_ENABLED=false` (keep disabled until evaluation passes)
 - **Postgres & Redis:** `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`, `DATABASE_URL` (`postgresql+asyncpg://...`), `REDIS_URL`
 - **API & Web:** `ENVIRONMENT`, `LOG_LEVEL`, `CORS_ORIGINS`, `DEV_USER_EMAIL`, `NEXT_PUBLIC_API_BASE_URL`
 - **Optional host port overrides (if defaults `5432`/`6379`/`3000` are busy):** `POSTGRES_HOST_PORT`, `REDIS_HOST_PORT`, `WEB_HOST_PORT`
