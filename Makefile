@@ -1,8 +1,8 @@
-.PHONY: up down logs migrate seed smee \
-	lint lint-api lint-worker lint-github-client lint-sandbox-worker lint-web \
-	format-api format-worker format-github-client format-sandbox-worker \
-	typecheck typecheck-api typecheck-worker typecheck-github-client typecheck-sandbox-worker typecheck-web \
-	test test-api test-worker test-github-client test-sandbox-worker build-web check
+.PHONY: up down logs migrate seed smee eval \
+	lint lint-api lint-worker lint-eval lint-github-client lint-sandbox-worker lint-web \
+	format-api format-worker format-eval format-github-client format-sandbox-worker \
+	typecheck typecheck-api typecheck-worker typecheck-eval typecheck-github-client typecheck-sandbox-worker typecheck-web \
+	test test-api test-worker test-eval test-github-client test-sandbox-worker build-web check
 
 up:
 	docker compose up -d --build
@@ -35,6 +35,12 @@ lint-worker:
 format-worker:
 	cd services/agent-worker && uv run ruff format --check .
 
+lint-eval:
+	cd services/agent-worker && uv run ruff check ../../evaluation
+
+format-eval:
+	cd services/agent-worker && uv run ruff format --check ../../evaluation
+
 lint-github-client:
 	cd packages/github-client && uv run ruff check .
 
@@ -50,13 +56,16 @@ format-sandbox-worker:
 lint-web:
 	cd apps/web && npm run lint
 
-lint: lint-api format-api lint-worker format-worker lint-github-client format-github-client lint-sandbox-worker format-sandbox-worker lint-web
+lint: lint-api format-api lint-worker format-worker lint-eval format-eval lint-github-client format-github-client lint-sandbox-worker format-sandbox-worker lint-web
 
 typecheck-api:
 	cd services/api && uv run mypy .
 
 typecheck-worker:
 	cd services/agent-worker && uv run mypy .
+
+typecheck-eval:
+	cd services/agent-worker && uv run mypy ../../evaluation
 
 typecheck-github-client:
 	cd packages/github-client && uv run mypy .
@@ -67,7 +76,7 @@ typecheck-sandbox-worker:
 typecheck-web:
 	cd apps/web && npm run typecheck
 
-typecheck: typecheck-api typecheck-worker typecheck-github-client typecheck-sandbox-worker typecheck-web
+typecheck: typecheck-api typecheck-worker typecheck-eval typecheck-github-client typecheck-sandbox-worker typecheck-web
 
 test-api:
 	cd services/api && uv run pytest -v
@@ -75,13 +84,19 @@ test-api:
 test-worker:
 	cd services/agent-worker && uv run pytest -v
 
+test-eval:
+	cd services/agent-worker && uv run pytest -v ../../evaluation/investigation/tests
+
 test-github-client:
 	cd packages/github-client && uv run pytest -v
 
 test-sandbox-worker:
 	cd services/sandbox-worker && uv run pytest -v
 
-test: test-api test-worker test-github-client test-sandbox-worker
+test: test-api test-worker test-eval test-github-client test-sandbox-worker
+
+eval:
+	cd services/agent-worker && uv run python ../../evaluation/investigation/run_eval.py $(EVAL_ARGS)
 
 build-web:
 	cd apps/web && npm run build

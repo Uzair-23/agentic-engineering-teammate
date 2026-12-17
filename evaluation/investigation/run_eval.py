@@ -1,0 +1,1203 @@
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import subprocess
+import sys
+import time
+import uuid
+from collections.abc import Awaitable, Callable, Sequence
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Literal
+
+from dotenv import load_dotenv
+from pydantic import BaseModel, Field
+
+_EVAL_DIR = Path(__file__).resolve().parent
+_REPO_ROOT = _EVAL_DIR.parents[1]
+_WORKER_ROOT = _REPO_ROOT / "services" / "agent-worker"
+for _path in (str(_REPO_ROOT), str(_WORKER_ROOT)):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
+
+from app.models import (  # noqa: E402
+    AgentEvent,
+    Artifact,
+    GitHubInstallation,
+    Repository,
+    Task,
+    TaskRun,
+    TaskStatus,
+    User,
+)
+from app.services.issue_snapshot import build_issue_snapshot  # noqa: E402
+from checkout.askpass import build_git_env  # noqa: E402
+from github_client import GitHubClient, GitHubClientConfig  # noqa: E402
+from redis.asyncio import Redis  # noqa: E402
+from shared_schemas import InvestigationOutcome, InvestigationReport  # noqa: E402
+from sqlalchemy import select  # noqa: E402
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine  # noqa: E402
+
+from core.config import WorkerSettings, load_worker_settings  # noqa: E402
+from llm import RateLimitExceededError, RedisDailyQuotaStore, create_router  # noqa: E402
+from prompts.investigation import PROMPT_VERSION  # noqa: E402
+from worker.runner import run_investigation_async  # noqa: E402
+
+CaseRunStatus = Literal["completed", "failed", "quota_exhausted"]
+QuotaLimitKind = Literal["tpd_exhausted", "rpd_exhausted"]
+
+_QUOTA_FAILURE_REASONS = frozenset({"RATE_LIMIT_TPD_EXHAUSTED", "RATE_LIMIT_RPD_EXHAUSTED"})
+_DEFAULT_DATASET_PATH = _REPO_ROOT / "evaluation" / "investigation_cases.json"
+_DEFAULT_OUTPUT_DIR = _REPO_ROOT / "eval-results"
+
+
+class EvalConfigurationError(RuntimeError):
+    """Raised when required evaluation environment variables or DB rows are missing."""
+
+
+class EvalCase(BaseModel):
+    """Single curated investigation evaluation case."""
+
+    id: str = Field(min_length=1)
+    issue_number: int = Field(ge=1)
+    expected_outcome: InvestigationOutcome
+    expected_files: list[str] = Field(default_factory=list)
+    notes: str = ""
+
+
+class EvalDataset(BaseModel):
+    """Curated issue evaluation dataset loaded from JSON."""
+
+    dataset: str = Field(min_length=1)
+    cases: list[EvalCase] = Field(min_length=1)
+
+
+class CaseMetrics(BaseModel):
+    """Deterministic scoring and telemetry for one case evaluation run."""
+
+    case_id: str
+    issue_number: int
+    commit_sha: str
+    prompt_version: str
+    model: str
+    status: CaseRunStatus
+    task_id: str | None = None
+    run_id: str | None = None
+    expected_outcome: InvestigationOutcome
+    actual_outcome: InvestigationOutcome | None = None
+    outcome_match: bool | None = None
+    expected_files: list[str] = Field(default_factory=list)
+    predicted_files: list[str] = Field(default_factory=list)
+    relevant_file_hits: int = 0
+    relevant_file_recall: float | None = None
+    relevant_file_precision: float | None = None
+    verified_evidence: int = 0
+    total_evidence: int = 0
+    evidence_verification_rate: float | None = None
+    llm_calls: int = 0
+    tokens: int = 0
+    latency_ms: float = 0.0
+    failure_reason: str | None = None
+    recorded_at: str
+
+
+class ModelAggregateMetrics(BaseModel):
+    """Separate aggregate metrics per model with explicit denominators."""
+
+    model: str
+    dataset: str
+    prompt_versions: list[str] = Field(default_factory=list)
+    commit_shas: list[str] = Field(default_factory=list)
+    dataset_total_cases: int
+    total_cases_recorded: int
+    completed_cases: int
+    failed_cases: int
+    quota_exhausted_cases: int
+    outcome_matches: int
+    outcome_denominator: int
+    recall_applicable_cases: int
+    recall_macro: float | None = None
+    relevant_file_hits_total: int
+    relevant_file_expected_total: int
+    recall_micro: float | None = None
+    precision_applicable_cases: int
+    precision_macro: float | None = None
+    relevant_file_predicted_total: int
+    precision_micro: float | None = None
+    verified_evidence_total: int
+    total_evidence_total: int
+    evidence_verification_rate: float | None = None
+    total_llm_calls: int
+    total_tokens: int
+    mean_latency_ms: float | None = None
+
+
+class EvalStore(BaseModel):
+    """Persistent evaluation store across reruns and models."""
+
+    dataset: str
+    updated_at: str
+    results: dict[str, CaseMetrics] = Field(default_factory=dict)
+
+
+class PipelineCaseOutcome(BaseModel):
+    """Outcome returned by executing one case through the real pipeline."""
+
+    status: CaseRunStatus
+    task_id: str | None = None
+    run_id: str | None = None
+    commit_sha: str
+    report: InvestigationReport | None = None
+    llm_calls: int = 0
+    tokens: int = 0
+    latency_ms: float = 0.0
+    failure_reason: str | None = None
+    quota_limit_kind: QuotaLimitKind | None = None
+
+
+class PlannedCaseAction(BaseModel):
+    """Dry-run / pre-execution plan entry for one case."""
+
+    case_id: str
+    issue_number: int
+    cache_key: str
+    action: Literal["skip_cached", "run"]
+    commit_sha: str
+    prompt_version: str
+    model: str
+
+
+class EvalRunSummary(BaseModel):
+    """Structured return summary of a `run_eval` invocation."""
+
+    dataset: str
+    model: str
+    commit_sha: str
+    prompt_version: str
+    dry_run: bool
+    planned: list[PlannedCaseAction]
+    ran_cases: int
+    skipped_cached: int
+    stopped_due_to_quota: bool
+    quota_limit_kind: QuotaLimitKind | None = None
+    results_path: Path | None = None
+    summary_path: Path | None = None
+
+
+CaseExecutor = Callable[[EvalCase, str, str], Awaitable[PipelineCaseOutcome]]
+CommitShaResolver = Callable[[], Awaitable[str]]
+
+
+def normalize_repo_path(path: str) -> str:
+    """Normalize repository relative paths for deterministic comparison."""
+    normalized = path.replace("\\", "/").strip()
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    return normalized
+
+
+def make_cache_key(
+    case_id: str,
+    commit_sha: str,
+    prompt_version: str,
+    model: str,
+) -> str:
+    """Build deterministic cache key from (case_id, commit_sha, prompt_version, model)."""
+    return f"{case_id}::{commit_sha}::{prompt_version}::{model}"
+
+
+def parse_repo_full_name(value: str | None) -> tuple[str, str]:
+    """Validate and split EVAL_REPO_FULL_NAME (`owner/name`)."""
+    raw = (value or "").strip()
+    if not raw or "/" not in raw:
+        raise EvalConfigurationError(
+            "EVAL_REPO_FULL_NAME must be set to '<owner>/<repo>' in .env or environment"
+        )
+    parts = raw.split("/")
+    if len(parts) != 2 or not parts[0].strip() or not parts[1].strip():
+        raise EvalConfigurationError(
+            f"EVAL_REPO_FULL_NAME must have format '<owner>/<repo>', got {raw!r}"
+        )
+    return parts[0].strip(), parts[1].strip()
+
+
+def load_dataset(dataset_path: Path) -> EvalDataset:
+    """Load and validate an evaluation dataset JSON file."""
+    if not dataset_path.is_file():
+        raise EvalConfigurationError(f"Evaluation dataset file not found: {dataset_path}")
+    raw = json.loads(dataset_path.read_text(encoding="utf-8"))
+    return EvalDataset.model_validate(raw)
+
+
+def select_cases(
+    dataset: EvalDataset,
+    *,
+    case_ids: Sequence[str] | None = None,
+    limit: int | None = None,
+) -> list[EvalCase]:
+    """Filter dataset cases by explicit case IDs and optional positive limit."""
+    selected = list(dataset.cases)
+    if case_ids:
+        wanted = {cid.strip() for cid in case_ids if cid.strip()}
+        available = {case.id for case in dataset.cases}
+        unknown = sorted(wanted - available)
+        if unknown:
+            raise EvalConfigurationError(f"Requested unknown case IDs: {', '.join(unknown)}")
+        selected = [case for case in selected if case.id in wanted]
+    if limit is not None:
+        if limit < 1:
+            raise EvalConfigurationError("--limit must be >= 1")
+        selected = selected[:limit]
+    return selected
+
+
+def load_eval_store(results_path: Path, *, dataset_name: str) -> EvalStore:
+    """Load persistent evaluation cache/results JSON, or return an empty store."""
+    if not results_path.is_file():
+        return EvalStore(
+            dataset=dataset_name,
+            updated_at=datetime.now(UTC).isoformat(),
+            results={},
+        )
+    data = json.loads(results_path.read_text(encoding="utf-8"))
+    store = EvalStore.model_validate(data)
+    if store.dataset != dataset_name:
+        raise EvalConfigurationError(
+            f"Existing results file dataset {store.dataset!r} does not match {dataset_name!r}"
+        )
+    return store
+
+
+def save_eval_store(results_path: Path, store: EvalStore) -> None:
+    """Persist evaluation store JSON atomically."""
+    results_path.parent.mkdir(parents=True, exist_ok=True)
+    store.updated_at = datetime.now(UTC).isoformat()
+    tmp_path = results_path.with_suffix(".json.tmp")
+    tmp_path.write_text(
+        json.dumps(store.model_dump(mode="json"), indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    tmp_path.replace(results_path)
+
+
+def score_case_report(
+    case: EvalCase,
+    report: InvestigationReport,
+    *,
+    commit_sha: str,
+    prompt_version: str,
+    model: str,
+    task_id: str | None,
+    run_id: str | None,
+    latency_ms: float,
+    llm_calls: int | None = None,
+    tokens: int | None = None,
+) -> CaseMetrics:
+    """Deterministically score a single InvestigationReport against an EvalCase."""
+    expected_norm = [normalize_repo_path(p) for p in case.expected_files if p.strip()]
+    expected_unique = list(dict.fromkeys(expected_norm))
+    predicted_norm = [
+        normalize_repo_path(item.path) for item in report.relevant_files if item.path.strip()
+    ]
+    predicted_unique = list(dict.fromkeys(predicted_norm))
+
+    expected_set = set(expected_unique)
+    predicted_set = set(predicted_unique)
+    hits = len(expected_set & predicted_set)
+
+    recall: float | None = hits / len(expected_set) if expected_set else None
+    precision: float | None = hits / len(predicted_set) if predicted_set else None
+
+    verified_count = sum(1 for ev in report.evidence if ev.verified)
+    total_evidence = len(report.evidence)
+    verification_rate: float | None = (
+        verified_count / total_evidence if total_evidence > 0 else None
+    )
+
+    resolved_calls = llm_calls if llm_calls is not None else report.metadata.llm_calls
+    resolved_tokens = tokens if tokens is not None else report.metadata.tokens
+    resolved_commit = report.metadata.commit_sha or commit_sha
+
+    return CaseMetrics(
+        case_id=case.id,
+        issue_number=case.issue_number,
+        commit_sha=resolved_commit,
+        prompt_version=prompt_version,
+        model=model,
+        status="completed",
+        task_id=task_id,
+        run_id=run_id,
+        expected_outcome=case.expected_outcome,
+        actual_outcome=report.outcome,
+        outcome_match=(report.outcome == case.expected_outcome),
+        expected_files=expected_unique,
+        predicted_files=predicted_unique,
+        relevant_file_hits=hits,
+        relevant_file_recall=recall,
+        relevant_file_precision=precision,
+        verified_evidence=verified_count,
+        total_evidence=total_evidence,
+        evidence_verification_rate=verification_rate,
+        llm_calls=resolved_calls,
+        tokens=resolved_tokens,
+        latency_ms=round(latency_ms, 2),
+        failure_reason=None,
+        recorded_at=datetime.now(UTC).isoformat(),
+    )
+
+
+def _latest_entries_by_case(entries: Sequence[CaseMetrics]) -> list[CaseMetrics]:
+    """Keep the most recently recorded entry per case_id for a single model."""
+    latest: dict[str, CaseMetrics] = {}
+    for entry in entries:
+        existing = latest.get(entry.case_id)
+        if existing is None or entry.recorded_at >= existing.recorded_at:
+            latest[entry.case_id] = entry
+    return sorted(latest.values(), key=lambda item: (item.issue_number, item.case_id))
+
+
+def aggregate_model_metrics(
+    dataset: EvalDataset,
+    entries: Sequence[CaseMetrics],
+    *,
+    model: str,
+) -> ModelAggregateMetrics:
+    """Aggregate separate metrics with explicit denominators for one model."""
+    deduped = _latest_entries_by_case(entries)
+    completed = [e for e in deduped if e.status == "completed"]
+    failed = [e for e in deduped if e.status == "failed"]
+    quota_stopped = [e for e in deduped if e.status == "quota_exhausted"]
+
+    outcome_matches = sum(1 for e in completed if e.outcome_match is True)
+    outcome_den = len(completed)
+
+    recall_cases = [e for e in completed if e.relevant_file_recall is not None]
+    recall_macro = (
+        sum(
+            float(e.relevant_file_recall)
+            for e in recall_cases
+            if e.relevant_file_recall is not None
+        )
+        / len(recall_cases)
+        if recall_cases
+        else None
+    )
+    hits_for_recall = sum(e.relevant_file_hits for e in recall_cases)
+    expected_total = sum(len(e.expected_files) for e in recall_cases)
+    recall_micro = hits_for_recall / expected_total if expected_total > 0 else None
+
+    precision_cases = [e for e in completed if e.relevant_file_precision is not None]
+    precision_macro = (
+        sum(
+            float(e.relevant_file_precision)
+            for e in precision_cases
+            if e.relevant_file_precision is not None
+        )
+        / len(precision_cases)
+        if precision_cases
+        else None
+    )
+    hits_for_precision = sum(e.relevant_file_hits for e in completed)
+    predicted_total = sum(len(e.predicted_files) for e in completed)
+    precision_micro = hits_for_precision / predicted_total if predicted_total > 0 else None
+
+    verified_total = sum(e.verified_evidence for e in completed)
+    evidence_total = sum(e.total_evidence for e in completed)
+    evidence_rate = verified_total / evidence_total if evidence_total > 0 else None
+
+    total_calls = sum(e.llm_calls for e in deduped)
+    total_tokens = sum(e.tokens for e in deduped)
+    mean_latency = (
+        round(sum(e.latency_ms for e in completed) / len(completed), 2) if completed else None
+    )
+
+    return ModelAggregateMetrics(
+        model=model,
+        dataset=dataset.dataset,
+        prompt_versions=sorted({e.prompt_version for e in deduped}),
+        commit_shas=sorted({e.commit_sha for e in deduped}),
+        dataset_total_cases=len(dataset.cases),
+        total_cases_recorded=len(deduped),
+        completed_cases=len(completed),
+        failed_cases=len(failed),
+        quota_exhausted_cases=len(quota_stopped),
+        outcome_matches=outcome_matches,
+        outcome_denominator=outcome_den,
+        recall_applicable_cases=len(recall_cases),
+        recall_macro=recall_macro,
+        relevant_file_hits_total=hits_for_recall,
+        relevant_file_expected_total=expected_total,
+        recall_micro=recall_micro,
+        precision_applicable_cases=len(precision_cases),
+        precision_macro=precision_macro,
+        relevant_file_predicted_total=predicted_total,
+        precision_micro=precision_micro,
+        verified_evidence_total=verified_total,
+        total_evidence_total=evidence_total,
+        evidence_verification_rate=evidence_rate,
+        total_llm_calls=total_calls,
+        total_tokens=total_tokens,
+        mean_latency_ms=mean_latency,
+    )
+
+
+def _fmt_ratio(num: int, den: int) -> str:
+    if den <= 0:
+        return f"N/A ({num}/{den})"
+    return f"{(num / den) * 100:.1f}% ({num}/{den})"
+
+
+def _fmt_macro(val: float | None, count: int) -> str:
+    if val is None or count <= 0:
+        return f"N/A (0/{count})"
+    return f"{val * 100:.1f}% (n={count})"
+
+
+def render_markdown_summary(dataset: EvalDataset, store: EvalStore) -> str:
+    """Render side-by-side Markdown evaluation summary with explicit denominators."""
+    by_model: dict[str, list[CaseMetrics]] = {}
+    for entry in store.results.values():
+        by_model.setdefault(entry.model, []).append(entry)
+
+    models = sorted(by_model.keys())
+    aggregates = {
+        model: aggregate_model_metrics(dataset, by_model[model], model=model) for model in models
+    }
+
+    lines: list[str] = [
+        f"# Investigation Evaluation Summary — `{dataset.dataset}`",
+        "",
+        f"- **Dataset:** `{dataset.dataset}` ({len(dataset.cases)} curated cases)",
+        f"- **Updated at:** `{store.updated_at}`",
+        "- **Reporting policy:** Every metric is reported separately with its explicit "
+        "numerator/denominator; no single combined score is computed.",
+        "",
+    ]
+
+    if not models:
+        lines.append("_No evaluation results recorded yet._")
+        lines.append("")
+        return "\n".join(lines)
+
+    lines.append("## Side-by-Side Model Comparison")
+    lines.append("")
+    header = "| Metric | " + " | ".join(f"`{m}`" for m in models) + " |"
+    separator = "| --- | " + " | ".join("---:" for _ in models) + " |"
+    lines.extend([header, separator])
+
+    def _row(label: str, values: list[str]) -> str:
+        return "| " + label + " | " + " | ".join(values) + " |"
+
+    lines.append(
+        _row(
+            "Cases completed / dataset",
+            [
+                f"{aggregates[m].completed_cases}/{aggregates[m].dataset_total_cases}"
+                for m in models
+            ],
+        )
+    )
+    lines.append(
+        _row(
+            "Failed / quota-stopped cases",
+            [
+                f"{aggregates[m].failed_cases} failed, {aggregates[m].quota_exhausted_cases} quota"
+                for m in models
+            ],
+        )
+    )
+    lines.append(
+        _row(
+            "Outcome match",
+            [
+                _fmt_ratio(aggregates[m].outcome_matches, aggregates[m].outcome_denominator)
+                for m in models
+            ],
+        )
+    )
+    lines.append(
+        _row(
+            "Relevant-file recall (micro)",
+            [
+                _fmt_ratio(
+                    aggregates[m].relevant_file_hits_total,
+                    aggregates[m].relevant_file_expected_total,
+                )
+                for m in models
+            ],
+        )
+    )
+    lines.append(
+        _row(
+            "Relevant-file recall (macro, expected > 0)",
+            [
+                _fmt_macro(aggregates[m].recall_macro, aggregates[m].recall_applicable_cases)
+                for m in models
+            ],
+        )
+    )
+    lines.append(
+        _row(
+            "Relevant-file precision (micro)",
+            [
+                _fmt_ratio(
+                    aggregates[m].relevant_file_hits_total,
+                    aggregates[m].relevant_file_predicted_total,
+                )
+                for m in models
+            ],
+        )
+    )
+    lines.append(
+        _row(
+            "Relevant-file precision (macro, predicted > 0)",
+            [
+                _fmt_macro(
+                    aggregates[m].precision_macro,
+                    aggregates[m].precision_applicable_cases,
+                )
+                for m in models
+            ],
+        )
+    )
+    lines.append(
+        _row(
+            "Evidence verification rate",
+            [
+                _fmt_ratio(
+                    aggregates[m].verified_evidence_total,
+                    aggregates[m].total_evidence_total,
+                )
+                for m in models
+            ],
+        )
+    )
+    lines.append(_row("Total LLM calls", [str(aggregates[m].total_llm_calls) for m in models]))
+    lines.append(_row("Total tokens", [str(aggregates[m].total_tokens) for m in models]))
+    lines.append(
+        _row(
+            "Mean case latency (ms)",
+            [
+                (
+                    f"{aggregates[m].mean_latency_ms:.1f} ms (n={aggregates[m].completed_cases})"
+                    if aggregates[m].mean_latency_ms is not None
+                    else "N/A (n=0)"
+                )
+                for m in models
+            ],
+        )
+    )
+    lines.append("")
+
+    for model in models:
+        agg = aggregates[model]
+        entries = _latest_entries_by_case(by_model[model])
+        lines.append(f"## Per-Case Details — `{model}`")
+        lines.append("")
+        lines.append(
+            f"Prompt versions: `{', '.join(agg.prompt_versions)}` | "
+            f"Commits: `{', '.join(sha[:10] for sha in agg.commit_shas)}`"
+        )
+        lines.append("")
+        lines.append(
+            "| Case | Issue | Status | Outcome (exp -> got) | Match | Recall | Precision | "
+            "Verified evidence | LLM calls | Tokens | Latency (ms) |"
+        )
+        lines.append("| --- | ---: | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |")
+        for entry in entries:
+            outcome_col = (
+                f"`{entry.expected_outcome}` -> `{entry.actual_outcome}`"
+                if entry.actual_outcome
+                else f"`{entry.expected_outcome}` -> `{entry.failure_reason or entry.status}`"
+            )
+            match_col = (
+                "yes"
+                if entry.outcome_match is True
+                else ("no" if entry.outcome_match is False else "N/A")
+            )
+            recall_col = (
+                _fmt_ratio(entry.relevant_file_hits, len(entry.expected_files))
+                if entry.expected_files
+                else "N/A (0 expected)"
+            )
+            prec_col = (
+                _fmt_ratio(entry.relevant_file_hits, len(entry.predicted_files))
+                if entry.predicted_files
+                else "N/A (0 predicted)"
+            )
+            ev_col = (
+                _fmt_ratio(entry.verified_evidence, entry.total_evidence)
+                if entry.total_evidence > 0
+                else "N/A (0/0)"
+            )
+            lines.append(
+                f"| `{entry.case_id}` | #{entry.issue_number} | `{entry.status}` | "
+                f"{outcome_col} | {match_col} | {recall_col} | {prec_col} | {ev_col} | "
+                f"{entry.llm_calls} | {entry.tokens} | {entry.latency_ms:.1f} |"
+            )
+        lines.append("")
+
+    return "\n".join(lines)
+
+
+async def resolve_remote_head_sha(
+    github_client: GitHubClient,
+    *,
+    installation_id: int,
+    owner: str,
+    name: str,
+) -> str:
+    """Resolve current remote HEAD commit SHA using token-isolated GIT_ASKPASS."""
+    token = await github_client.get_installation_token(installation_id)
+    env = build_git_env(token)
+    remote_url = f"https://github.com/{owner}/{name}.git"
+
+    def _run_ls_remote() -> str:
+        proc = subprocess.run(
+            ["git", "ls-remote", remote_url, "HEAD"],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=30,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise EvalConfigurationError(
+                f"Failed to resolve remote HEAD SHA for {owner}/{name} (exit {proc.returncode})"
+            )
+        line = proc.stdout.strip().splitlines()[0] if proc.stdout.strip() else ""
+        sha = line.split()[0] if line else ""
+        if len(sha) < 7:
+            raise EvalConfigurationError(f"Unexpected git ls-remote output for {owner}/{name}")
+        return sha
+
+    return await asyncio.to_thread(_run_ls_remote)
+
+
+def _quota_kind_from_reason(
+    failure_reason: str | None,
+    payload: dict[str, Any] | None = None,
+) -> QuotaLimitKind | None:
+    if failure_reason == "RATE_LIMIT_TPD_EXHAUSTED":
+        return "tpd_exhausted"
+    if failure_reason == "RATE_LIMIT_RPD_EXHAUSTED":
+        return "rpd_exhausted"
+    if payload:
+        limit_kind = payload.get("limit_kind")
+        if limit_kind == "tpd_exhausted":
+            return "tpd_exhausted"
+        if limit_kind == "rpd_exhausted":
+            return "rpd_exhausted"
+    return None
+
+
+async def execute_evaluation(
+    *,
+    dataset: EvalDataset,
+    model: str,
+    prompt_version: str,
+    commit_sha: str,
+    output_dir: Path,
+    case_executor: CaseExecutor,
+    case_ids: Sequence[str] | None = None,
+    limit: int | None = None,
+    dry_run: bool = False,
+    pace_seconds: float = 0.0,
+) -> EvalRunSummary:
+    """Execute evaluation loop with caching, quota-exhaustion stop, and reporting."""
+    selected = select_cases(dataset, case_ids=case_ids, limit=limit)
+    results_path = output_dir / "results.json"
+    summary_path = output_dir / "summary.md"
+    store = load_eval_store(results_path, dataset_name=dataset.dataset)
+
+    planned: list[PlannedCaseAction] = []
+    for case in selected:
+        key = make_cache_key(case.id, commit_sha, prompt_version, model)
+        existing = store.results.get(key)
+        action: Literal["skip_cached", "run"] = (
+            "skip_cached" if existing is not None and existing.status == "completed" else "run"
+        )
+        planned.append(
+            PlannedCaseAction(
+                case_id=case.id,
+                issue_number=case.issue_number,
+                cache_key=key,
+                action=action,
+                commit_sha=commit_sha,
+                prompt_version=prompt_version,
+                model=model,
+            )
+        )
+
+    skipped_count = sum(1 for item in planned if item.action == "skip_cached")
+    if dry_run:
+        return EvalRunSummary(
+            dataset=dataset.dataset,
+            model=model,
+            commit_sha=commit_sha,
+            prompt_version=prompt_version,
+            dry_run=True,
+            planned=planned,
+            ran_cases=0,
+            skipped_cached=skipped_count,
+            stopped_due_to_quota=False,
+            results_path=None,
+            summary_path=None,
+        )
+
+    ran_cases = 0
+    stopped_due_to_quota = False
+    quota_limit_kind: QuotaLimitKind | None = None
+
+    to_run = [
+        (case, plan) for case, plan in zip(selected, planned, strict=True) if plan.action == "run"
+    ]
+
+    for idx, (case, _plan) in enumerate(to_run):
+        if idx > 0 and pace_seconds > 0:
+            await asyncio.sleep(pace_seconds)
+
+        ran_cases += 1
+        outcome = await case_executor(case, commit_sha, model)
+        effective_sha = outcome.commit_sha or commit_sha
+        cache_key = make_cache_key(case.id, effective_sha, prompt_version, model)
+
+        if outcome.status == "completed" and outcome.report is not None:
+            metrics = score_case_report(
+                case,
+                outcome.report,
+                commit_sha=effective_sha,
+                prompt_version=prompt_version,
+                model=model,
+                task_id=outcome.task_id,
+                run_id=outcome.run_id,
+                latency_ms=outcome.latency_ms,
+                llm_calls=outcome.llm_calls,
+                tokens=outcome.tokens,
+            )
+            store.results[cache_key] = metrics
+        else:
+            metrics = CaseMetrics(
+                case_id=case.id,
+                issue_number=case.issue_number,
+                commit_sha=effective_sha,
+                prompt_version=prompt_version,
+                model=model,
+                status=outcome.status,
+                task_id=outcome.task_id,
+                run_id=outcome.run_id,
+                expected_outcome=case.expected_outcome,
+                actual_outcome=None,
+                outcome_match=None,
+                expected_files=[normalize_repo_path(p) for p in case.expected_files],
+                predicted_files=[],
+                relevant_file_hits=0,
+                relevant_file_recall=None,
+                relevant_file_precision=None,
+                verified_evidence=0,
+                total_evidence=0,
+                evidence_verification_rate=None,
+                llm_calls=outcome.llm_calls,
+                tokens=outcome.tokens,
+                latency_ms=round(outcome.latency_ms, 2),
+                failure_reason=outcome.failure_reason,
+                recorded_at=datetime.now(UTC).isoformat(),
+            )
+            store.results[cache_key] = metrics
+
+        save_eval_store(results_path, store)
+        summary_path.write_text(render_markdown_summary(dataset, store), encoding="utf-8")
+
+        if outcome.status == "quota_exhausted" or outcome.quota_limit_kind is not None:
+            stopped_due_to_quota = True
+            quota_limit_kind = outcome.quota_limit_kind or _quota_kind_from_reason(
+                outcome.failure_reason
+            )
+            break
+
+    if not to_run:
+        save_eval_store(results_path, store)
+        summary_path.write_text(render_markdown_summary(dataset, store), encoding="utf-8")
+
+    return EvalRunSummary(
+        dataset=dataset.dataset,
+        model=model,
+        commit_sha=commit_sha,
+        prompt_version=prompt_version,
+        dry_run=False,
+        planned=planned,
+        ran_cases=ran_cases,
+        skipped_cached=skipped_count,
+        stopped_due_to_quota=stopped_due_to_quota,
+        quota_limit_kind=quota_limit_kind,
+        results_path=results_path,
+        summary_path=summary_path,
+    )
+
+
+async def _run_cli_live(args: argparse.Namespace) -> int:
+    load_dotenv(_REPO_ROOT / ".env", override=False)
+    owner, repo_name = parse_repo_full_name(os.environ.get("EVAL_REPO_FULL_NAME"))
+    dataset = load_dataset(Path(args.dataset))
+    settings: WorkerSettings = load_worker_settings()
+    output_dir = Path(args.output_dir)
+    case_ids = args.cases.split(",") if args.cases else None
+
+    if args.dry_run:
+        sha = args.commit_sha or "dry-run-head"
+        summary = await execute_evaluation(
+            dataset=dataset,
+            model=settings.LLM_PRIMARY_MODEL,
+            prompt_version=PROMPT_VERSION,
+            commit_sha=sha,
+            output_dir=output_dir,
+            case_executor=_unused_dry_run_executor,
+            case_ids=case_ids,
+            limit=args.limit,
+            dry_run=True,
+            pace_seconds=args.pace_seconds,
+        )
+        print(
+            f"[DRY RUN] dataset={summary.dataset} repo={owner}/{repo_name} "
+            f"model={summary.model} prompt={summary.prompt_version} "
+            f"max_request_tokens={settings.LLM_MAX_REQUEST_TOKENS}"
+        )
+        for item in summary.planned:
+            print(
+                f"  - {item.case_id} (#{item.issue_number}): {item.action} [key={item.cache_key}]"
+            )
+        return 0
+
+    if settings.GITHUB_APP_ID is None or settings.GITHUB_APP_PRIVATE_KEY_PATH is None:
+        raise EvalConfigurationError(
+            "GITHUB_APP_ID and GITHUB_APP_PRIVATE_KEY_PATH must be configured for live evaluation"
+        )
+
+    engine = create_async_engine(str(settings.DATABASE_URL), future=True)
+    session_factory = async_sessionmaker(engine, expire_on_commit=False)
+    redis_client = Redis.from_url(str(settings.REDIS_URL), decode_responses=True)
+    github_client = GitHubClient(
+        GitHubClientConfig(
+            app_id=settings.GITHUB_APP_ID,
+            private_key_path=settings.GITHUB_APP_PRIVATE_KEY_PATH,
+            api_base_url=settings.GITHUB_API_BASE_URL,
+        )
+    )
+    router = create_router(
+        settings,
+        daily_quota_store=RedisDailyQuotaStore(redis_client),
+    )
+
+    try:
+        async with session_factory() as session:
+            row = (
+                await session.execute(
+                    select(Repository, GitHubInstallation)
+                    .join(
+                        GitHubInstallation,
+                        Repository.installation_id == GitHubInstallation.id,
+                    )
+                    .where(
+                        Repository.owner == owner,
+                        Repository.name == repo_name,
+                        Repository.is_active.is_(True),
+                    )
+                )
+            ).first()
+            if row is None:
+                raise EvalConfigurationError(
+                    f"Active synced repository {owner}/{repo_name!r} not found in database"
+                )
+            repository, installation = row[0], row[1]
+
+            user = (
+                await session.execute(select(User).order_by(User.created_at.asc()).limit(1))
+            ).scalar_one_or_none()
+            if user is None:
+                raise EvalConfigurationError(
+                    "No user found in database; run seed_dev_data before live evaluation"
+                )
+
+        commit_sha = args.commit_sha or await resolve_remote_head_sha(
+            github_client,
+            installation_id=installation.installation_id,
+            owner=owner,
+            name=repo_name,
+        )
+
+        async def _execute_live_case(
+            case: EvalCase,
+            target_sha: str,
+            model_name: str,
+        ) -> PipelineCaseOutcome:
+            started = time.perf_counter()
+            issue = await github_client.get_issue(
+                installation.installation_id,
+                owner,
+                repo_name,
+                case.issue_number,
+            )
+            max_comments = int(os.environ.get("ISSUE_MAX_COMMENTS", "50"))
+            max_body_chars = int(os.environ.get("ISSUE_MAX_BODY_CHARS", "16000"))
+            comments = await github_client.list_issue_comments(
+                installation.installation_id,
+                owner,
+                repo_name,
+                case.issue_number,
+                max_comments=max_comments,
+            )
+            snapshot = build_issue_snapshot(
+                issue,
+                comments,
+                max_comments=max_comments,
+                max_body_chars=max_body_chars,
+            )
+
+            task_id = uuid.uuid4()
+            run_id = uuid.uuid4()
+            idem_key = f"eval:{case.id}:{target_sha}:{PROMPT_VERSION}:{model_name}:{run_id}"
+
+            async with session_factory() as session:
+                task = Task(
+                    id=task_id,
+                    repository_id=repository.id,
+                    issue_number=case.issue_number,
+                    issue_title=issue.title[:512] if issue.title else None,
+                    issue_url=issue.html_url,
+                    status=TaskStatus.QUEUED,
+                    current_stage="queued",
+                    created_by=user.id,
+                    idempotency_key=idem_key,
+                )
+                run = TaskRun(
+                    id=run_id,
+                    task_id=task_id,
+                    status=TaskStatus.QUEUED,
+                )
+                snapshot_artifact = Artifact(
+                    run_id=run_id,
+                    artifact_type="issue_snapshot",
+                    storage_key=f"db://artifacts/{run_id}/issue_snapshot.json",
+                    artifact_metadata=snapshot,
+                )
+                session.add_all(
+                    [
+                        task,
+                        run,
+                        snapshot_artifact,
+                        AgentEvent(
+                            run_id=run_id,
+                            agent="evaluation",
+                            event_type="task_created",
+                            payload={"case_id": case.id, "issue_number": case.issue_number},
+                        ),
+                    ]
+                )
+                await session.commit()
+
+            try:
+                await run_investigation_async(
+                    str(task_id),
+                    str(run_id),
+                    settings=settings,
+                    session_factory=session_factory,
+                    redis_client=redis_client,
+                    github_client=github_client,
+                    router=router,
+                    stop_after_investigation=True,
+                )
+            except RateLimitExceededError as exc:
+                elapsed_ms = (time.perf_counter() - started) * 1000.0
+                if exc.limit_kind in {"tpd_exhausted", "rpd_exhausted"}:
+                    limit_kind: QuotaLimitKind = (
+                        "tpd_exhausted" if exc.limit_kind == "tpd_exhausted" else "rpd_exhausted"
+                    )
+                    return PipelineCaseOutcome(
+                        status="quota_exhausted",
+                        task_id=str(task_id),
+                        run_id=str(run_id),
+                        commit_sha=target_sha,
+                        latency_ms=elapsed_ms,
+                        failure_reason=f"RATE_LIMIT_{exc.limit_kind.upper()}",
+                        quota_limit_kind=limit_kind,
+                    )
+                return PipelineCaseOutcome(
+                    status="failed",
+                    task_id=str(task_id),
+                    run_id=str(run_id),
+                    commit_sha=target_sha,
+                    latency_ms=elapsed_ms,
+                    failure_reason=f"RATE_LIMIT_{exc.limit_kind.upper()}",
+                )
+
+            elapsed_ms = (time.perf_counter() - started) * 1000.0
+
+            async with session_factory() as session:
+                db_task = (
+                    await session.execute(select(Task).where(Task.id == task_id))
+                ).scalar_one()
+                report_art = (
+                    await session.execute(
+                        select(Artifact)
+                        .where(
+                            Artifact.run_id == run_id,
+                            Artifact.artifact_type == "investigation_report",
+                        )
+                        .order_by(Artifact.created_at.desc())
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+                events = (
+                    (await session.execute(select(AgentEvent).where(AgentEvent.run_id == run_id)))
+                    .scalars()
+                    .all()
+                )
+
+            llm_calls = 0
+            tokens = 0
+            detected_quota: QuotaLimitKind | None = _quota_kind_from_reason(db_task.failure_reason)
+            for ev in events:
+                if ev.event_type == "llm_call" and isinstance(ev.payload, dict):
+                    llm_calls += 1
+                    total = ev.payload.get("total_tokens")
+                    if isinstance(total, int | float):
+                        tokens += int(total)
+                elif ev.event_type == "run_failed" and isinstance(ev.payload, dict):
+                    detected_quota = detected_quota or _quota_kind_from_reason(
+                        db_task.failure_reason,
+                        ev.payload,
+                    )
+
+            if db_task.failure_reason in _QUOTA_FAILURE_REASONS or detected_quota is not None:
+                return PipelineCaseOutcome(
+                    status="quota_exhausted",
+                    task_id=str(task_id),
+                    run_id=str(run_id),
+                    commit_sha=target_sha,
+                    llm_calls=llm_calls,
+                    tokens=tokens,
+                    latency_ms=elapsed_ms,
+                    failure_reason=db_task.failure_reason,
+                    quota_limit_kind=detected_quota or "tpd_exhausted",
+                )
+
+            if report_art is None:
+                return PipelineCaseOutcome(
+                    status="failed",
+                    task_id=str(task_id),
+                    run_id=str(run_id),
+                    commit_sha=target_sha,
+                    llm_calls=llm_calls,
+                    tokens=tokens,
+                    latency_ms=elapsed_ms,
+                    failure_reason=db_task.failure_reason or "missing_investigation_report",
+                )
+
+            report = InvestigationReport.model_validate(report_art.artifact_metadata)
+            return PipelineCaseOutcome(
+                status="completed",
+                task_id=str(task_id),
+                run_id=str(run_id),
+                commit_sha=report.metadata.commit_sha or target_sha,
+                report=report,
+                llm_calls=llm_calls or report.metadata.llm_calls,
+                tokens=tokens or report.metadata.tokens,
+                latency_ms=elapsed_ms,
+            )
+
+        summary = await execute_evaluation(
+            dataset=dataset,
+            model=settings.LLM_PRIMARY_MODEL,
+            prompt_version=PROMPT_VERSION,
+            commit_sha=commit_sha,
+            output_dir=output_dir,
+            case_executor=_execute_live_case,
+            case_ids=case_ids,
+            limit=args.limit,
+            dry_run=False,
+            pace_seconds=args.pace_seconds,
+        )
+        print(
+            f"Evaluation finished: dataset={summary.dataset} model={summary.model} "
+            f"ran={summary.ran_cases} skipped_cached={summary.skipped_cached}"
+        )
+        if summary.stopped_due_to_quota:
+            print(
+                f"STOPPED EARLY: router reported daily quota exhausted "
+                f"({summary.quota_limit_kind}); partial results saved."
+            )
+        if summary.results_path and summary.summary_path:
+            print(f"Results JSON: {summary.results_path}")
+            print(f"Summary MD:   {summary.summary_path}")
+        return 0
+    finally:
+        await github_client.aclose()
+        await redis_client.aclose()
+        await engine.dispose()
+
+
+async def _unused_dry_run_executor(
+    _case: EvalCase,
+    _commit_sha: str,
+    _model: str,
+) -> PipelineCaseOutcome:
+    raise AssertionError("case_executor must never be invoked during --dry-run")
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    """Build CLI argument parser for Phase 3 investigation evaluation."""
+    parser = argparse.ArgumentParser(
+        description="Run Phase 3 investigation evaluation on a controlled sample repository.",
+    )
+    parser.add_argument(
+        "--dataset",
+        default=str(_DEFAULT_DATASET_PATH),
+        help="Path to investigation cases JSON dataset.",
+    )
+    parser.add_argument(
+        "--output-dir",
+        default=str(_DEFAULT_OUTPUT_DIR),
+        help="Directory where results.json and summary.md are written (gitignored).",
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="Maximum number of selected cases to evaluate in this run.",
+    )
+    parser.add_argument(
+        "--cases",
+        default=None,
+        help="Comma-separated list of case IDs to run (e.g. c1-precise,c6-vague).",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Validate config/cache and print planned actions without invoking models or tasks.",
+    )
+    parser.add_argument(
+        "--pace-seconds",
+        type=float,
+        default=1.0,
+        help="Delay in seconds between live case executions (default: 1.0).",
+    )
+    parser.add_argument(
+        "--commit-sha",
+        default=None,
+        help="Optional commit SHA override for cache keys (defaults to remote HEAD SHA).",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entrypoint."""
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    return asyncio.run(_run_cli_live(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

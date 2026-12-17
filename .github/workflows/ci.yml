@@ -181,6 +181,18 @@ jobs:
       - name: Run pytest (mocked SDK/fakes only)
         run: uv run pytest -v
 
+      - name: Ruff lint (evaluation)
+        run: uv run ruff check ../../evaluation
+
+      - name: Ruff format check (evaluation)
+        run: uv run ruff format --check ../../evaluation
+
+      - name: Mypy strict type check (evaluation)
+        run: uv run mypy ../../evaluation
+
+      - name: Run evaluation unit tests (mocked LLMs only)
+        run: uv run pytest -v ../../evaluation/investigation/tests
+
   web:
     name: Web (lint, typecheck, build)
     runs-on: ubuntu-latest

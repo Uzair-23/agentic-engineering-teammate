@@ -148,6 +148,22 @@ Or per service:
   npm run typecheck
   npm run build
   ```
+- **Investigation Evaluation (Phase 3, offline tests vs live harness):**
+  - Offline unit tests (mocked LLMs, run in CI):
+    ```bash
+    cd services/agent-worker
+    uv run ruff check ../../evaluation
+    uv run ruff format --check ../../evaluation
+    uv run mypy ../../evaluation
+    uv run pytest -v ../../evaluation/investigation/tests
+    ```
+  - Live evaluation against your synced sample repository (set `EVAL_REPO_FULL_NAME=<owner>/<repo>` in `.env`, never commit it; outputs land in gitignored `eval-results/` as `results.json` and `summary.md`):
+    ```bash
+    make eval EVAL_ARGS="--dry-run"
+    make eval EVAL_ARGS="--limit 2 --cases c1-precise,c6-vague"
+    # Switch primary model to record side-by-side comparison in eval-results/summary.md
+    LLM_PRIMARY_MODEL=qwen/qwen3.8-27b make eval
+    ```
 
 ## Stack Management
 

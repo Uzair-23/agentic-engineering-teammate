@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import groq
@@ -79,6 +80,10 @@ def _make_raw_response(
             completion_tokens_details=SimpleNamespace(reasoning_tokens=reasoning_tokens),
         ),
     )
+
+    async def _async_parse() -> Any:
+        return parsed
+
     return SimpleNamespace(
         headers=headers
         if headers is not None
@@ -87,7 +92,7 @@ def _make_raw_response(
             "x-ratelimit-remaining-tokens": "6400",
             "x-ratelimit-reset-tokens": "9.5s",
         },
-        parse=lambda: parsed,
+        parse=_async_parse,
     )
 
 

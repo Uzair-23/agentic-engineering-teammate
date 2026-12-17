@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import time
 from typing import Any, Literal
 
@@ -295,7 +296,10 @@ class GroqProvider:
                 rate_headers = extract_ratelimit_headers(
                     getattr(raw_response, "headers", None),
                 )
-                parsed_response = raw_response.parse()
+                maybe_parsed = raw_response.parse()
+                parsed_response = (
+                    await maybe_parsed if inspect.isawaitable(maybe_parsed) else maybe_parsed
+                )
             else:
                 parsed_response = await asyncio.wait_for(
                     completions.create(**create_kwargs),
