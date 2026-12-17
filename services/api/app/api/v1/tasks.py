@@ -19,6 +19,8 @@ from github_client import (
     RateLimited,
     Unauthorized,
 )
+from pydantic import ValidationError
+from shared_schemas import InvestigationReport
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 
@@ -40,7 +42,7 @@ from app.models import (
     TaskRun,
     TaskStatus,
 )
-from app.schemas import EventRead, PaginatedResponse, TaskCreate, TaskRead
+from app.schemas import EventRead, PaginatedResponse, TaskCreate, TaskRead, TaskRunSummary
 from app.services.issue_snapshot import build_issue_snapshot
 from app.services.task_queue import CANCEL_FLAG_TTL_SECONDS, cancel_flag_key
 
@@ -475,6 +477,84 @@ async def cancel_task(
     return TaskRead.model_validate(task)
 
 
+def _coerce_int(value: object) -> int:
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value)
+    return 0
+
+
+async def _load_run_summaries(
+    session: DbSession,
+    task_ids: list[UUID],
+) -> dict[UUID, TaskRunSummary]:
+    if not task_ids:
+        return {}
+
+    run_rows = (
+        await session.execute(
+            select(TaskRun.id, TaskRun.task_id)
+            .where(TaskRun.task_id.in_(task_ids))
+            .order_by(TaskRun.task_id, TaskRun.created_at.desc(), TaskRun.id.desc())
+        )
+    ).all()
+
+    latest_run_by_task: dict[UUID, UUID] = {}
+    for run_id, run_task_id in run_rows:
+        if run_task_id not in latest_run_by_task:
+            latest_run_by_task[run_task_id] = run_id
+
+    if not latest_run_by_task:
+        return {}
+
+    run_to_task = {run_id: task_id for task_id, run_id in latest_run_by_task.items()}
+    llm_counts: dict[UUID, int] = {task_id: 0 for task_id in latest_run_by_task}
+    token_totals: dict[UUID, int] = {task_id: 0 for task_id in latest_run_by_task}
+    latest_models: dict[UUID, str | None] = {task_id: None for task_id in latest_run_by_task}
+
+    event_rows = (
+        await session.execute(
+            select(AgentEvent.run_id, AgentEvent.payload)
+            .where(
+                AgentEvent.run_id.in_(list(run_to_task.keys())),
+                AgentEvent.event_type == "llm_call",
+            )
+            .order_by(AgentEvent.created_at.asc(), AgentEvent.id.asc())
+        )
+    ).all()
+
+    for event_run_id, payload in event_rows:
+        if not isinstance(event_run_id, UUID):
+            continue
+        target_task_id = run_to_task.get(event_run_id)
+        if target_task_id is None:
+            continue
+        llm_counts[target_task_id] += 1
+        if isinstance(payload, dict):
+            total_tokens = payload.get("total_tokens")
+            if total_tokens is not None:
+                token_totals[target_task_id] += _coerce_int(total_tokens)
+            else:
+                token_totals[target_task_id] += _coerce_int(
+                    payload.get("input_tokens")
+                ) + _coerce_int(payload.get("output_tokens"))
+            model_name = payload.get("model")
+            if isinstance(model_name, str) and model_name:
+                latest_models[target_task_id] = model_name
+
+    return {
+        task_id: TaskRunSummary(
+            llm_calls=llm_counts[task_id],
+            tokens=token_totals[task_id],
+            model=latest_models[task_id],
+        )
+        for task_id in latest_run_by_task
+    }
+
+
 @router.get("", response_model=PaginatedResponse[TaskRead])
 async def list_tasks(
     current_user: CurrentUser,
@@ -504,8 +584,14 @@ async def list_tasks(
         .scalars()
         .all()
     )
+    summaries = await _load_run_summaries(session, [row.id for row in rows])
     return PaginatedResponse[TaskRead](
-        items=[TaskRead.model_validate(row) for row in rows],
+        items=[
+            TaskRead.model_validate(row).model_copy(
+                update={"run_summary": summaries.get(row.id, TaskRunSummary())}
+            )
+            for row in rows
+        ],
         total=total,
         limit=limit,
         offset=offset,
@@ -520,7 +606,54 @@ async def get_task(
 ) -> TaskRead:
     """Return a single task owned by the current user."""
     task = await _get_owned_task(session, task_id, current_user.id)
-    return TaskRead.model_validate(task)
+    summaries = await _load_run_summaries(session, [task.id])
+    return TaskRead.model_validate(task).model_copy(
+        update={"run_summary": summaries.get(task.id, TaskRunSummary())}
+    )
+
+
+@router.get("/{task_id}/investigation", response_model=InvestigationReport)
+async def get_task_investigation(
+    task_id: UUID,
+    current_user: CurrentUser,
+    session: DbSession,
+) -> InvestigationReport:
+    """Return the latest investigation_report artifact for a task owned by the current user."""
+    await _get_owned_task(session, task_id, current_user.id)
+
+    artifact = (
+        await session.execute(
+            select(Artifact)
+            .join(TaskRun, Artifact.run_id == TaskRun.id)
+            .where(
+                TaskRun.task_id == task_id,
+                Artifact.artifact_type == "investigation_report",
+            )
+            .order_by(Artifact.created_at.desc(), Artifact.id.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if artifact is None:
+        _typed_error(
+            status.HTTP_404_NOT_FOUND,
+            "investigation_not_found",
+            "Investigation report not found",
+        )
+
+    try:
+        return InvestigationReport.model_validate(artifact.artifact_metadata)
+    except ValidationError as exc:
+        _LOGGER.error(
+            "invalid_investigation_report_artifact",
+            task_id=str(task_id),
+            artifact_id=str(artifact.id),
+            error=str(exc),
+        )
+        _typed_error(
+            status.HTTP_500_INTERNAL_SERVER_ERROR,
+            "invalid_investigation_report",
+            "Stored investigation report failed schema validation",
+        )
 
 
 @router.get("/{task_id}/events", response_model=PaginatedResponse[EventRead])

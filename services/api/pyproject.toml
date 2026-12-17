@@ -16,6 +16,7 @@ dependencies = [
     "pydantic-settings>=2.6.0,<3.0.0",
     "pydantic[email]>=2.10.0,<3.0.0",
     "redis>=5.2.0,<6.0.0",
+    "shared-schemas",
     "sqlalchemy[asyncio]>=2.0.36,<3.0.0",
     "structlog>=24.4.0,<26.0.0",
     "uvicorn[standard]>=0.32.0,<1.0.0",
@@ -35,6 +36,7 @@ packages = ["app"]
 
 [tool.uv.sources]
 github-client = { path = "../../packages/github-client", editable = true }
+shared-schemas = { path = "../../packages/shared-schemas", editable = true }
 
 [tool.ruff]
 target-version = "py312"

@@ -2,193 +2,1026 @@
 
 import Link from "next/link";
 import { useParams } from "next/navigation";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { StatusBadge } from "@/components/status-badge";
 import {
-  type AgentEvent,
+  ApiError,
+  cancelTask,
   getTask,
+  getTaskInvestigation,
   listTaskEvents,
+  type AgentEvent,
+  type CodeEvidence,
+  type InvestigationReport,
   type Task,
 } from "@/lib/api";
 
+const BASE_POLL_INTERVAL_MS = 3000;
+const MAX_BACKOFF_INTERVAL_MS = 30000;
+const FINAL_INVESTIGATION_STAGES = new Set<string>([
+  "investigation_complete",
+  "needs_clarification",
+  "out_of_scope",
+  "failed",
+  "cancelled",
+]);
+const REPORT_READY_STAGES = new Set<string>([
+  "investigation_complete",
+  "needs_clarification",
+  "out_of_scope",
+]);
+
+function isPollingActive(task: Task): boolean {
+  if (task.status !== "QUEUED" && task.status !== "ANALYZING") {
+    return false;
+  }
+  if (task.current_stage && FINAL_INVESTIGATION_STAGES.has(task.current_stage)) {
+    return false;
+  }
+  return true;
+}
+
+function canCancelTask(task: Task): boolean {
+  return (
+    task.status === "CREATED" ||
+    task.status === "QUEUED" ||
+    task.status === "ANALYZING"
+  );
+}
+
+function safeHttpUrl(url: string | null | undefined): string | null {
+  if (!url) {
+    return null;
+  }
+  const trimmed = url.trim();
+  if (trimmed.startsWith("https://") || trimmed.startsWith("http://")) {
+    return trimmed;
+  }
+  return null;
+}
+
+function readString(payload: Record<string, unknown>, key: string): string | null {
+  const value = payload[key];
+  return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+function readNumber(payload: Record<string, unknown>, key: string): number | null {
+  const value = payload[key];
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function formatStageLabel(stage: string | null | undefined): string {
+  if (!stage) {
+    return "pending";
+  }
+  return stage.replaceAll("_", " ");
+}
+
+interface TimelineEntry {
+  title: string;
+  detail: string;
+  tone: "default" | "rate_limit" | "error" | "success" | "cancelled";
+}
+
+function describeEvent(event: AgentEvent): TimelineEntry {
+  const payload = event.payload ?? {};
+  switch (event.event_type) {
+    case "task_created":
+      return {
+        title: "Task created",
+        detail: "Task record persisted in PostgreSQL.",
+        tone: "default",
+      };
+    case "issue_ingested": {
+      const issueNum = readNumber(payload, "issue_number");
+      return {
+        title: "Issue snapshot stored",
+        detail:
+          issueNum !== null
+            ? `Stored untrusted snapshot for issue #${issueNum}.`
+            : "Stored untrusted issue snapshot.",
+        tone: "default",
+      };
+    }
+    case "task_queued": {
+      const celeryId = readString(payload, "celery_task_id");
+      return {
+        title: "Queued for worker",
+        detail: celeryId ? `Job ID: ${celeryId}` : "Dispatched to agent worker.",
+        tone: "default",
+      };
+    }
+    case "node_transition": {
+      const fromStage = readString(payload, "from_stage");
+      const toStage = readString(payload, "to_stage");
+      const node = readString(payload, "node");
+      const statusText = readString(payload, "status");
+      const transition =
+        fromStage && toStage
+          ? `${formatStageLabel(fromStage)} -> ${formatStageLabel(toStage)}`
+          : formatStageLabel(toStage ?? node ?? "stage");
+      return {
+        title: `Stage: ${formatStageLabel(toStage ?? node ?? "transition")}`,
+        detail: statusText ? `${transition} (${statusText})` : transition,
+        tone:
+          toStage === "investigation_complete"
+            ? "success"
+            : toStage === "needs_clarification"
+              ? "rate_limit"
+              : "default",
+      };
+    }
+    case "llm_rate_limit_wait": {
+      const limitKind = readString(payload, "limit_kind");
+      const waitSeconds = readNumber(payload, "wait_seconds");
+      const model = readString(payload, "model");
+      const node = readString(payload, "node");
+      const parts = [
+        node ? `node ${formatStageLabel(node)}` : null,
+        model ? `model ${model}` : null,
+        limitKind ? `limit ${limitKind}` : null,
+        waitSeconds !== null ? `wait ${waitSeconds.toFixed(1)}s` : null,
+      ].filter((part): part is string => part !== null);
+      return {
+        title: "Waiting for rate limit",
+        detail:
+          parts.length > 0
+            ? parts.join(" · ")
+            : "LLM router paused until provider quota window resets.",
+        tone: "rate_limit",
+      };
+    }
+    case "llm_call": {
+      const node = readString(payload, "node");
+      const model = readString(payload, "model");
+      const totalTokens = readNumber(payload, "total_tokens");
+      const latencyMs = readNumber(payload, "latency_ms");
+      const outcome = readString(payload, "outcome");
+      const parts = [
+        model ?? null,
+        totalTokens !== null ? `${totalTokens} tokens` : null,
+        latencyMs !== null ? `${Math.round(latencyMs)}ms` : null,
+        outcome ?? null,
+      ].filter((part): part is string => part !== null);
+      return {
+        title: node ? `LLM call (${formatStageLabel(node)})` : "LLM call",
+        detail: parts.length > 0 ? parts.join(" · ") : "Completed model call.",
+        tone: "default",
+      };
+    }
+    case "cancellation_requested":
+      return {
+        title: "Cancellation requested",
+        detail: "Stop signal sent to worker.",
+        tone: "cancelled",
+      };
+    case "task_cancelled":
+      return {
+        title: "Task cancelled",
+        detail: "Worker exited and cleaned up workspace.",
+        tone: "cancelled",
+      };
+    case "run_failed": {
+      const reason =
+        readString(payload, "failure_reason") ??
+        readString(payload, "error_type") ??
+        "Worker execution failed.";
+      return {
+        title: "Run failed",
+        detail: reason,
+        tone: "error",
+      };
+    }
+    default: {
+      const toolName = readString(payload, "tool_name") ?? readString(payload, "tool");
+      if (toolName) {
+        const statusVal = readString(payload, "status") ?? readString(payload, "outcome");
+        return {
+          title: `Tool: ${toolName}`,
+          detail: statusVal ?? `Executed by ${event.agent}.`,
+          tone: "default",
+        };
+      }
+      return {
+        title: formatStageLabel(event.event_type),
+        detail: `Recorded by ${event.agent}.`,
+        tone: "default",
+      };
+    }
+  }
+}
+
+function EvidenceBlock({
+  evidenceId,
+  evidence,
+}: {
+  evidenceId: string;
+  evidence: CodeEvidence | undefined;
+}) {
+  if (!evidence) {
+    return (
+      <div className="rounded border border-amber-500/40 bg-amber-950/30 p-3 text-xs text-amber-200">
+        Referenced evidence <code className="font-mono">{evidenceId}</code> was not
+        found in the report evidence list (unverified).
+      </div>
+    );
+  }
+
+  return (
+    <div
+      className={`rounded border p-3 ${
+        evidence.verified
+          ? "border-zinc-800 bg-zinc-900/70"
+          : "border-amber-500/50 bg-amber-950/20"
+      }`}
+    >
+      <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-zinc-300">
+            {evidence.id}
+          </span>
+          <code className="font-mono text-zinc-100">
+            {evidence.path}:{evidence.start_line}-{evidence.end_line}
+          </code>
+        </div>
+        {evidence.verified ? (
+          <span className="rounded-full border border-emerald-500/40 bg-emerald-950/40 px-2 py-0.5 font-medium text-emerald-300">
+            Verified
+          </span>
+        ) : (
+          <span className="rounded-full border border-amber-500/60 bg-amber-950/60 px-2 py-0.5 font-medium text-amber-200">
+            Unverified evidence — not confirmed verbatim on disk
+          </span>
+        )}
+      </div>
+      <pre className="overflow-x-auto rounded border border-zinc-800 bg-zinc-950 p-3 font-mono text-xs whitespace-pre-wrap break-words text-zinc-200">
+        <code>{evidence.snippet}</code>
+      </pre>
+    </div>
+  );
+}
+
+function outcomeStyle(outcome: InvestigationReport["outcome"]): {
+  label: string;
+  classes: string;
+} {
+  switch (outcome) {
+    case "investigated":
+      return {
+        label: "Investigated",
+        classes: "border-emerald-500/40 bg-emerald-950/40 text-emerald-300",
+      };
+    case "needs_clarification":
+      return {
+        label: "Needs clarification",
+        classes: "border-amber-500/50 bg-amber-950/50 text-amber-200",
+      };
+    case "out_of_scope":
+      return {
+        label: "Out of scope",
+        classes: "border-rose-500/40 bg-rose-950/40 text-rose-200",
+      };
+  }
+}
+
 export default function TaskDetailPage() {
   const params = useParams<{ id: string }>();
-  const taskId = typeof params.id === "string" ? params.id : "";
+  const taskId = typeof params?.id === "string" ? params.id : "";
 
+  if (!taskId) {
+    return (
+      <div className="rounded-lg border border-rose-500/40 bg-rose-950/30 p-6 text-rose-200">
+        <h1 className="text-base font-semibold">Unable to load task</h1>
+        <p className="mt-1 text-sm">Invalid task ID</p>
+        <Link
+          href="/tasks"
+          className="mt-4 inline-block rounded border border-zinc-700 px-3 py-1.5 text-sm font-medium text-zinc-300 hover:bg-zinc-900"
+        >
+          Back to tasks
+        </Link>
+      </div>
+    );
+  }
+
+  return <TaskDetailContent key={taskId} taskId={taskId} />;
+}
+
+function TaskDetailContent({ taskId }: { taskId: string }) {
   const [task, setTask] = useState<Task | null>(null);
   const [events, setEvents] = useState<AgentEvent[]>([]);
+  const [report, setReport] = useState<InvestigationReport | null>(null);
+
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
+  const [pollError, setPollError] = useState<string | null>(null);
+  const [nextPollDelayMs, setNextPollDelayMs] = useState<number | null>(null);
+
+  const [reportLoading, setReportLoading] = useState<boolean>(false);
+  const [reportError, setReportError] = useState<string | null>(null);
+  const [reportChecked, setReportChecked] = useState<boolean>(false);
+
+  const [isCancelling, setIsCancelling] = useState<boolean>(false);
+  const [cancelError, setCancelError] = useState<string | null>(null);
+  const [refreshNonce, setRefreshNonce] = useState<number>(0);
+
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mountedRef = useRef<boolean>(true);
+  const reportLoadedRef = useRef<boolean>(false);
+  const hasLoadedTaskRef = useRef<boolean>(false);
+
+  const fetchInvestigation = useCallback(async (id: string) => {
+    setReportLoading(true);
+    setReportError(null);
+    try {
+      const data = await getTaskInvestigation(id);
+      if (!mountedRef.current) {
+        return;
+      }
+      reportLoadedRef.current = true;
+      setReport(data);
+    } catch (err) {
+      if (!mountedRef.current) {
+        return;
+      }
+      if (err instanceof ApiError && err.status === 404) {
+        setReport(null);
+      } else {
+        setReportError(
+          err instanceof Error
+            ? err.message
+            : "Failed to load investigation report",
+        );
+      }
+    } finally {
+      if (mountedRef.current) {
+        setReportLoading(false);
+        setReportChecked(true);
+      }
+    }
+  }, []);
 
   useEffect(() => {
-    if (!taskId) {
-      return;
-    }
+    mountedRef.current = true;
+    let cancelled = false;
+    let consecutiveErrors = 0;
 
-    let active = true;
+    async function runPoll(isInitial: boolean) {
+      if (timerRef.current !== null) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
 
-    async function load() {
       try {
         const [taskData, eventsData] = await Promise.all([
           getTask(taskId),
-          listTaskEvents(taskId),
+          listTaskEvents(taskId, 100, 0),
         ]);
-        if (!active) {
+        if (cancelled || !mountedRef.current) {
           return;
         }
+
+        consecutiveErrors = 0;
+        hasLoadedTaskRef.current = true;
+        setPollError(null);
+        setError(null);
         setTask(taskData);
         setEvents(eventsData.items);
-        setError(null);
+        setLoading(false);
+
+        const shouldFetchReport =
+          !reportLoadedRef.current &&
+          (isInitial ||
+            (taskData.current_stage !== null &&
+              REPORT_READY_STAGES.has(taskData.current_stage)) ||
+            !isPollingActive(taskData));
+
+        if (shouldFetchReport && taskData.status !== "CREATED") {
+          void fetchInvestigation(taskId);
+        }
+
+        if (isPollingActive(taskData)) {
+          setNextPollDelayMs(BASE_POLL_INTERVAL_MS);
+          timerRef.current = setTimeout(() => {
+            void runPoll(false);
+          }, BASE_POLL_INTERVAL_MS);
+        } else {
+          setNextPollDelayMs(null);
+        }
       } catch (err) {
-        if (!active) {
+        if (cancelled || !mountedRef.current) {
           return;
         }
-        setTask(null);
-        setEvents([]);
-        setError(
-          err instanceof Error ? err.message : "Failed to load task details.",
-        );
-      } finally {
-        if (active) {
+        const message =
+          err instanceof Error ? err.message : "Failed to load task details";
+        if (isInitial || !hasLoadedTaskRef.current) {
+          setError(message);
           setLoading(false);
+          setNextPollDelayMs(null);
+          return;
         }
+
+        consecutiveErrors += 1;
+        const exponent = Math.min(consecutiveErrors - 1, 4);
+        const delayMs = Math.min(
+          MAX_BACKOFF_INTERVAL_MS,
+          BASE_POLL_INTERVAL_MS * 2 ** exponent,
+        );
+        setPollError(
+          `${message}. Backing off — retrying in ${Math.round(delayMs / 1000)}s.`,
+        );
+        setNextPollDelayMs(delayMs);
+        timerRef.current = setTimeout(() => {
+          void runPoll(false);
+        }, delayMs);
       }
     }
 
-    void load();
-    return () => {
-      active = false;
-    };
-  }, [taskId]);
+    void runPoll(refreshNonce === 0);
 
-  const waitingForApproval =
-    task?.status === "AWAITING_PLAN_APPROVAL" ||
-    task?.status === "AWAITING_HUMAN_REVIEW";
+    return () => {
+      cancelled = true;
+      mountedRef.current = false;
+      if (timerRef.current !== null) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+    };
+  }, [taskId, refreshNonce, fetchInvestigation]);
+
+  async function handleCancel() {
+    if (!task || isCancelling) {
+      return;
+    }
+    setIsCancelling(true);
+    setCancelError(null);
+    try {
+      const updated = await cancelTask(task.id);
+      if (!mountedRef.current) {
+        return;
+      }
+      setTask((prev) => ({
+        ...updated,
+        run_summary: updated.run_summary ?? prev?.run_summary ?? null,
+      }));
+      if (timerRef.current !== null) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+      setNextPollDelayMs(null);
+      const eventsData = await listTaskEvents(task.id, 100, 0);
+      if (mountedRef.current) {
+        setEvents(eventsData.items);
+      }
+    } catch (err) {
+      if (mountedRef.current) {
+        setCancelError(
+          err instanceof Error ? err.message : "Failed to cancel task",
+        );
+      }
+    } finally {
+      if (mountedRef.current) {
+        setIsCancelling(false);
+      }
+    }
+  }
+
+  function handleManualRefresh() {
+    setRefreshNonce((prev) => prev + 1);
+    if (!reportLoadedRef.current) {
+      void fetchInvestigation(taskId);
+    }
+  }
+
+  const evidenceById = useMemo(() => {
+    const map = new Map<string, CodeEvidence>();
+    if (report) {
+      for (const item of report.evidence) {
+        map.set(item.id, item);
+      }
+    }
+    return map;
+  }, [report]);
+
+  const unreferencedEvidence = useMemo(() => {
+    if (!report) {
+      return [];
+    }
+    const cited = new Set<string>();
+    for (const fact of report.facts) {
+      for (const id of fact.evidence_ids) {
+        cited.add(id);
+      }
+    }
+    for (const hyp of report.hypotheses) {
+      for (const id of hyp.evidence_ids) {
+        cited.add(id);
+      }
+    }
+    return report.evidence.filter((item) => !cited.has(item.id));
+  }, [report]);
+
+  const unverifiedCount = useMemo(() => {
+    if (!report) {
+      return 0;
+    }
+    return report.evidence.filter((item) => !item.verified).length;
+  }, [report]);
+
+  const waitingForRateLimit = useMemo(() => {
+    if (!task || !isPollingActive(task) || events.length === 0) {
+      return false;
+    }
+    const latest = events[events.length - 1];
+    return latest?.event_type === "llm_rate_limit_wait";
+  }, [task, events]);
+
+  if (loading) {
+    return (
+      <div className="space-y-4">
+        <div className="h-28 animate-pulse rounded-lg border border-zinc-800 bg-zinc-900/60 p-6" />
+        <div className="h-48 animate-pulse rounded-lg border border-zinc-800 bg-zinc-900/60 p-6" />
+      </div>
+    );
+  }
+
+  if (error || !task) {
+    return (
+      <div className="space-y-4">
+        <div className="rounded-lg border border-rose-500/40 bg-rose-950/30 p-6 text-rose-200">
+          <h1 className="text-base font-semibold">Unable to load task</h1>
+          <p className="mt-1 text-sm">{error ?? "Task not found"}</p>
+          <div className="mt-4 flex gap-3">
+            <button
+              type="button"
+              onClick={() => {
+                setLoading(true);
+                setError(null);
+                handleManualRefresh();
+              }}
+              className="rounded border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-sm font-medium text-zinc-100 hover:bg-zinc-800"
+            >
+              Retry
+            </button>
+            <Link
+              href="/tasks"
+              className="rounded border border-zinc-700 px-3 py-1.5 text-sm font-medium text-zinc-300 hover:bg-zinc-900"
+            >
+              Back to tasks
+            </Link>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const issueHref = safeHttpUrl(task.issue_url);
+  const runSummary = task.run_summary ?? { llm_calls: 0, tokens: 0, model: null };
+  const polling = isPollingActive(task);
 
   return (
     <div className="space-y-6">
-      <div>
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <Link
           href="/tasks"
-          className="text-sm font-medium text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-100"
+          className="text-sm font-medium text-zinc-400 hover:text-zinc-100"
         >
-          &larr; Back to Tasks
+          &larr; Back to tasks
         </Link>
+        <div className="flex flex-wrap items-center gap-2">
+          {nextPollDelayMs !== null ? (
+            <span className="rounded-full border border-sky-500/30 bg-sky-950/30 px-2.5 py-1 text-xs text-sky-300">
+              Live updates ({Math.round(nextPollDelayMs / 1000)}s)
+            </span>
+          ) : (
+            <span className="rounded-full border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs text-zinc-400">
+              Polling stopped ({formatStageLabel(task.current_stage ?? task.status)})
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={handleManualRefresh}
+            className="rounded border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800"
+          >
+            Refresh
+          </button>
+          {canCancelTask(task) && (
+            <button
+              type="button"
+              onClick={() => void handleCancel()}
+              disabled={isCancelling}
+              className="rounded border border-rose-500/50 bg-rose-950/40 px-3 py-1.5 text-xs font-medium text-rose-200 hover:bg-rose-900/50 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {isCancelling ? "Cancelling..." : "Cancel task"}
+            </button>
+          )}
+        </div>
       </div>
 
-      {!taskId ? (
-        <div className="rounded-lg border border-rose-200 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/40 p-6 text-sm text-rose-800 dark:text-rose-200">
-          Missing task ID in URL.
-        </div>
-      ) : loading ? (
-        <div className="rounded-lg border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 p-6 text-sm text-slate-600 dark:text-zinc-400">
-          Loading task details and events...
-        </div>
-      ) : error ? (
-        <div className="rounded-lg border border-rose-200 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/40 p-6 text-sm text-rose-800 dark:text-rose-200">
-          <p className="font-medium">Unable to load task</p>
-          <p className="mt-1">{error}</p>
-        </div>
-      ) : !task ? (
-        <div className="rounded-lg border border-dashed border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 p-8 text-center text-sm text-slate-600 dark:text-zinc-400">
-          Task not found.
-        </div>
-      ) : (
-        <div className="space-y-6">
-          <section className="rounded-lg border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 p-6">
-            <div className="flex flex-wrap items-start justify-between gap-4">
-              <div>
-                <h1 className="text-xl font-semibold tracking-tight">
-                  Issue #{task.issue_number}
-                </h1>
-                <p className="mt-1 font-mono text-xs text-slate-500 dark:text-zinc-400">
-                  {task.id}
-                </p>
-              </div>
-              <StatusBadge status={task.status} />
-            </div>
-
-            {waitingForApproval && (
-              <div className="mt-4 rounded-md border border-amber-200 dark:border-amber-900 bg-amber-50 dark:bg-amber-950/40 px-4 py-3 text-sm text-amber-900 dark:text-amber-200">
-                This task is currently waiting for human approval ({task.status}).
-              </div>
-            )}
-
-            {task.failure_reason && (
-              <div className="mt-4 rounded-md border border-rose-200 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/40 px-4 py-3 text-sm text-rose-800 dark:text-rose-200">
-                <span className="font-medium">Failure reason:</span>{" "}
-                {task.failure_reason}
-              </div>
-            )}
-
-            <dl className="mt-5 grid gap-4 text-sm sm:grid-cols-2">
-              <div>
-                <dt className="text-xs font-medium uppercase tracking-wide text-slate-500 dark:text-zinc-400">
-                  Current Stage
-                </dt>
-                <dd className="mt-1 font-mono text-xs">
-                  {task.current_stage ?? "—"}
-                </dd>
-              </div>
-              <div>
-                <dt className="text-xs font-medium uppercase tracking-wide text-slate-500 dark:text-zinc-400">
-                  Repository ID
-                </dt>
-                <dd className="mt-1 font-mono text-xs">{task.repository_id}</dd>
-              </div>
-              <div>
-                <dt className="text-xs font-medium uppercase tracking-wide text-slate-500 dark:text-zinc-400">
-                  Idempotency Key
-                </dt>
-                <dd className="mt-1 font-mono text-xs">{task.idempotency_key}</dd>
-              </div>
-              <div>
-                <dt className="text-xs font-medium uppercase tracking-wide text-slate-500 dark:text-zinc-400">
-                  Created At
-                </dt>
-                <dd className="mt-1 text-xs">
-                  {new Date(task.created_at).toLocaleString()}
-                </dd>
-              </div>
-            </dl>
-          </section>
-
-          <section className="rounded-lg border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 p-6">
-            <h2 className="text-base font-semibold">Event Timeline</h2>
-            {events.length === 0 ? (
-              <p className="mt-3 text-sm text-slate-500 dark:text-zinc-400">
-                No events recorded for this task yet.
-              </p>
-            ) : (
-              <ol className="mt-4 space-y-3">
-                {events.map((event) => (
-                  <li
-                    key={event.id}
-                    className="rounded-md border border-slate-200 dark:border-zinc-800 p-4 text-sm"
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-2">
-                        <span className="font-mono text-xs font-semibold text-slate-900 dark:text-zinc-100">
-                          {event.event_type}
-                        </span>
-                        <span className="rounded bg-slate-100 dark:bg-zinc-800 px-2 py-0.5 text-xs text-slate-700 dark:text-zinc-300">
-                          {event.agent}
-                        </span>
-                      </div>
-                      <span className="text-xs text-slate-500 dark:text-zinc-400">
-                        {new Date(event.created_at).toLocaleString()}
-                      </span>
-                    </div>
-                    <pre className="mt-2 overflow-x-auto rounded bg-slate-50 dark:bg-zinc-900 p-2.5 font-mono text-xs text-slate-700 dark:text-zinc-300">
-                      {JSON.stringify(event.payload, null, 2)}
-                    </pre>
-                  </li>
-                ))}
-              </ol>
-            )}
-          </section>
+      {pollError && (
+        <div className="rounded-lg border border-amber-500/40 bg-amber-950/30 px-4 py-3 text-sm text-amber-200">
+          Live refresh error: {pollError}
         </div>
       )}
+
+      {cancelError && (
+        <div className="rounded-lg border border-rose-500/40 bg-rose-950/30 px-4 py-3 text-sm text-rose-200">
+          Cancel failed: {cancelError}
+        </div>
+      )}
+
+      <section className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-6">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div className="space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-mono text-xs text-zinc-400">
+                Issue #{task.issue_number}
+              </span>
+              <StatusBadge status={task.status} />
+              <span className="rounded-full border border-zinc-700 bg-zinc-800 px-2.5 py-0.5 text-xs font-medium text-zinc-200">
+                Stage: {formatStageLabel(task.current_stage)}
+              </span>
+              {waitingForRateLimit && (
+                <span className="rounded-full border border-amber-500/50 bg-amber-950/50 px-2.5 py-0.5 text-xs font-medium text-amber-200">
+                  Waiting for rate limit
+                </span>
+              )}
+            </div>
+            <h1 className="text-xl font-semibold text-zinc-100">
+              {task.issue_title ?? `Issue #${task.issue_number}`}
+            </h1>
+            {issueHref ? (
+              <a
+                href={issueHref}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-block text-xs text-sky-400 hover:underline"
+              >
+                {issueHref}
+              </a>
+            ) : task.issue_url ? (
+              <p className="text-xs text-zinc-400">{task.issue_url}</p>
+            ) : null}
+          </div>
+
+          <div className="grid grid-cols-3 gap-3 rounded-lg border border-zinc-800 bg-zinc-950/70 p-3 text-xs">
+            <div>
+              <div className="text-zinc-400">LLM calls</div>
+              <div className="mt-0.5 font-mono text-sm font-semibold text-zinc-100">
+                {runSummary.llm_calls}
+              </div>
+            </div>
+            <div>
+              <div className="text-zinc-400">Tokens</div>
+              <div className="mt-0.5 font-mono text-sm font-semibold text-zinc-100">
+                {runSummary.tokens.toLocaleString()}
+              </div>
+            </div>
+            <div>
+              <div className="text-zinc-400">Model</div>
+              <div className="mt-0.5 max-w-[160px] truncate font-mono text-xs font-medium text-zinc-200">
+                {runSummary.model ?? "—"}
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {task.failure_reason && (
+          <div className="mt-4 rounded border border-rose-500/40 bg-rose-950/30 p-3 text-sm text-rose-200">
+            <span className="font-semibold">Failure reason: </span>
+            {task.failure_reason}
+          </div>
+        )}
+      </section>
+
+      <div className="grid gap-6 lg:grid-cols-3">
+        <section className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-6 lg:col-span-2">
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-lg font-semibold text-zinc-100">
+              Investigation Report
+            </h2>
+            {report && (
+              <span
+                className={`rounded-full border px-2.5 py-0.5 text-xs font-medium ${outcomeStyle(report.outcome).classes}`}
+              >
+                {outcomeStyle(report.outcome).label}
+              </span>
+            )}
+          </div>
+
+          {reportLoading && !report ? (
+            <div className="rounded border border-zinc-800 bg-zinc-950/60 p-6 text-sm text-zinc-400">
+              Loading investigation report...
+            </div>
+          ) : reportError ? (
+            <div className="rounded border border-rose-500/40 bg-rose-950/30 p-4 text-sm text-rose-200">
+              <p>{reportError}</p>
+              <button
+                type="button"
+                onClick={() => void fetchInvestigation(task.id)}
+                className="mt-3 rounded border border-zinc-700 bg-zinc-900 px-3 py-1 text-xs font-medium text-zinc-100 hover:bg-zinc-800"
+              >
+                Retry report load
+              </button>
+            </div>
+          ) : !report ? (
+            <div className="rounded border border-zinc-800 bg-zinc-950/60 p-6 text-sm text-zinc-400">
+              {polling || task.status === "CREATED"
+                ? "Investigation is in progress. The report will appear automatically once analysis finishes."
+                : reportChecked
+                  ? "No investigation report is available for this task."
+                  : "Waiting for investigation report..."}
+            </div>
+          ) : (
+            <div className="space-y-6">
+              {report.outcome === "needs_clarification" && (
+                <div className="rounded-lg border-2 border-amber-500/60 bg-amber-950/40 p-5">
+                  <h3 className="text-base font-semibold text-amber-200">
+                    Clarification Required Before Implementation
+                  </h3>
+                  <p className="mt-1 text-xs text-amber-100/80">
+                    The investigation stopped cleanly because key details are missing
+                    from the issue. Answer these questions before proceeding:
+                  </p>
+                  {report.missing_information.length > 0 ? (
+                    <ol className="mt-3 list-decimal space-y-1.5 pl-5 text-sm font-medium text-amber-100">
+                      {report.missing_information.map((question, idx) => (
+                        <li key={idx}>{question}</li>
+                      ))}
+                    </ol>
+                  ) : (
+                    <p className="mt-3 text-sm text-amber-100">
+                      No specific questions listed; see recommended next step below.
+                    </p>
+                  )}
+                </div>
+              )}
+
+              {report.outcome === "out_of_scope" && (
+                <div className="rounded-lg border border-rose-500/50 bg-rose-950/30 p-4 text-sm text-rose-200">
+                  <span className="font-semibold">Out of scope: </span>
+                  This issue falls outside the supported MVP scope.
+                </div>
+              )}
+
+              <div>
+                <h3 className="text-sm font-semibold uppercase tracking-wide text-zinc-400">
+                  Summary
+                </h3>
+                <p className="mt-2 whitespace-pre-wrap text-sm leading-relaxed text-zinc-200">
+                  {report.issue_summary}
+                </p>
+              </div>
+
+              <div className="grid gap-4 sm:grid-cols-2">
+                <div className="rounded border border-zinc-800 bg-zinc-950/60 p-4">
+                  <h3 className="text-xs font-semibold uppercase tracking-wide text-zinc-400">
+                    Expected Behavior
+                  </h3>
+                  <p className="mt-2 whitespace-pre-wrap text-sm text-zinc-200">
+                    {report.expected_behavior}
+                  </p>
+                </div>
+                <div className="rounded border border-zinc-800 bg-zinc-950/60 p-4">
+                  <h3 className="text-xs font-semibold uppercase tracking-wide text-zinc-400">
+                    Observed Behavior
+                  </h3>
+                  <p className="mt-2 whitespace-pre-wrap text-sm text-zinc-200">
+                    {report.observed_behavior}
+                  </p>
+                </div>
+              </div>
+
+              <div>
+                <h3 className="text-sm font-semibold uppercase tracking-wide text-zinc-400">
+                  Relevant Files ({report.relevant_files.length})
+                </h3>
+                {report.relevant_files.length === 0 ? (
+                  <p className="mt-2 text-sm text-zinc-400">
+                    No relevant files identified.
+                  </p>
+                ) : (
+                  <ul className="mt-2 space-y-2">
+                    {report.relevant_files.map((file, idx) => (
+                      <li
+                        key={`${file.path}-${idx}`}
+                        className="rounded border border-zinc-800 bg-zinc-950/60 p-3 text-sm"
+                      >
+                        <code className="font-mono text-xs text-sky-300">
+                          {file.path}
+                        </code>
+                        <p className="mt-1 text-zinc-300">{file.reason}</p>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+
+              <div className="rounded-lg border border-zinc-800 bg-zinc-950/40 p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="text-sm font-semibold uppercase tracking-wide text-emerald-300">
+                    FACTS ({report.facts.length})
+                  </h3>
+                  {unverifiedCount > 0 && (
+                    <span className="rounded border border-amber-500/50 bg-amber-950/40 px-2 py-0.5 text-xs text-amber-200">
+                      {unverifiedCount} unverified evidence snippet
+                      {unverifiedCount === 1 ? "" : "s"} in report
+                    </span>
+                  )}
+                </div>
+                <p className="mt-1 text-xs text-zinc-400">
+                  Direct observations grounded in repository evidence.
+                </p>
+                {report.facts.length === 0 ? (
+                  <p className="mt-3 text-sm text-zinc-400">
+                    No facts recorded.
+                  </p>
+                ) : (
+                  <div className="mt-3 space-y-4">
+                    {report.facts.map((fact, idx) => (
+                      <div
+                        key={idx}
+                        className="space-y-2 rounded border border-zinc-800 bg-zinc-900/50 p-4"
+                      >
+                        <p className="text-sm font-medium text-zinc-100">
+                          {fact.statement}
+                        </p>
+                        {fact.evidence_ids.length === 0 ? (
+                          <p className="text-xs text-amber-300">
+                            No evidence linked (unverified claim).
+                          </p>
+                        ) : (
+                          <div className="space-y-2">
+                            {fact.evidence_ids.map((evId) => (
+                              <EvidenceBlock
+                                key={evId}
+                                evidenceId={evId}
+                                evidence={evidenceById.get(evId)}
+                              />
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="rounded-lg border border-zinc-800 bg-zinc-950/40 p-4">
+                <h3 className="text-sm font-semibold uppercase tracking-wide text-sky-300">
+                  HYPOTHESES ({report.hypotheses.length})
+                </h3>
+                <p className="mt-1 text-xs text-zinc-400">
+                  Inferred causes or next-step theories. Any confidence score is a{" "}
+                  <strong className="text-zinc-200">model estimate only</strong> and
+                  is not a calibrated probability.
+                </p>
+                {report.hypotheses.length === 0 ? (
+                  <p className="mt-3 text-sm text-zinc-400">
+                    No hypotheses recorded.
+                  </p>
+                ) : (
+                  <div className="mt-3 space-y-4">
+                    {report.hypotheses.map((hypothesis, idx) => (
+                      <div
+                        key={idx}
+                        className="space-y-2 rounded border border-zinc-800 bg-zinc-900/50 p-4"
+                      >
+                        <div className="flex flex-wrap items-start justify-between gap-2">
+                          <p className="text-sm font-medium text-zinc-100">
+                            {hypothesis.description}
+                          </p>
+                          <span
+                            className="rounded border border-zinc-700 bg-zinc-800 px-2 py-0.5 text-xs text-zinc-200"
+                            title="Uncalibrated LLM estimate; not a calibrated probability"
+                          >
+                            Model estimate:{" "}
+                            {Math.round(hypothesis.confidence * 100)}% (not a
+                            calibrated probability)
+                          </span>
+                        </div>
+                        {hypothesis.evidence_ids.length === 0 ? (
+                          <p className="text-xs text-amber-300">
+                            No evidence linked (unverified hypothesis).
+                          </p>
+                        ) : (
+                          <div className="space-y-2">
+                            {hypothesis.evidence_ids.map((evId) => (
+                              <EvidenceBlock
+                                key={evId}
+                                evidenceId={evId}
+                                evidence={evidenceById.get(evId)}
+                              />
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {unreferencedEvidence.length > 0 && (
+                <div>
+                  <h3 className="text-sm font-semibold uppercase tracking-wide text-zinc-400">
+                    Additional Recorded Evidence ({unreferencedEvidence.length})
+                  </h3>
+                  <div className="mt-2 space-y-2">
+                    {unreferencedEvidence.map((item) => (
+                      <EvidenceBlock
+                        key={item.id}
+                        evidenceId={item.id}
+                        evidence={item}
+                      />
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {report.outcome !== "needs_clarification" && (
+                <div>
+                  <h3 className="text-sm font-semibold uppercase tracking-wide text-zinc-400">
+                    Missing Information
+                  </h3>
+                  {report.missing_information.length === 0 ? (
+                    <p className="mt-2 text-sm text-zinc-400">None noted.</p>
+                  ) : (
+                    <ul className="mt-2 list-disc space-y-1 pl-5 text-sm text-zinc-200">
+                      {report.missing_information.map((item, idx) => (
+                        <li key={idx}>{item}</li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )}
+
+              <div className="rounded border border-zinc-800 bg-zinc-950/60 p-4">
+                <h3 className="text-xs font-semibold uppercase tracking-wide text-zinc-400">
+                  Recommended Next Step
+                </h3>
+                <p className="mt-2 whitespace-pre-wrap text-sm text-zinc-100">
+                  {report.recommended_next_step}
+                </p>
+              </div>
+
+              <div className="flex flex-wrap gap-4 border-t border-zinc-800 pt-3 text-xs text-zinc-400">
+                <span>Model: {report.metadata.model}</span>
+                <span>Prompt: {report.metadata.prompt_version}</span>
+                <span>LLM calls: {report.metadata.llm_calls}</span>
+                <span>Tokens: {report.metadata.tokens.toLocaleString()}</span>
+                {report.metadata.commit_sha && (
+                  <span>
+                    Commit:{" "}
+                    <code className="font-mono text-zinc-300">
+                      {report.metadata.commit_sha.slice(0, 12)}
+                    </code>
+                  </span>
+                )}
+              </div>
+            </div>
+          )}
+        </section>
+
+        <section className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-6">
+          <h2 className="mb-4 text-lg font-semibold text-zinc-100">
+            Stage Timeline
+          </h2>
+          {events.length === 0 ? (
+            <p className="text-sm text-zinc-400">No events recorded yet.</p>
+          ) : (
+            <ol className="space-y-3">
+              {events.map((event) => {
+                const entry = describeEvent(event);
+                const borderClass =
+                  entry.tone === "rate_limit"
+                    ? "border-amber-500/50 bg-amber-950/20"
+                    : entry.tone === "error"
+                      ? "border-rose-500/40 bg-rose-950/20"
+                      : entry.tone === "success"
+                        ? "border-emerald-500/40 bg-emerald-950/20"
+                        : entry.tone === "cancelled"
+                          ? "border-zinc-700 bg-zinc-900/80"
+                          : "border-zinc-800 bg-zinc-950/50";
+                return (
+                  <li
+                    key={event.id}
+                    className={`rounded border p-3 ${borderClass}`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <span className="text-sm font-medium text-zinc-100">
+                        {entry.title}
+                      </span>
+                      <span className="shrink-0 font-mono text-[11px] text-zinc-400">
+                        {new Date(event.created_at).toLocaleTimeString()}
+                      </span>
+                    </div>
+                    <p className="mt-1 text-xs text-zinc-300">{entry.detail}</p>
+                  </li>
+                );
+              })}
+            </ol>
+          )}
+        </section>
+      </div>
     </div>
   );
 }

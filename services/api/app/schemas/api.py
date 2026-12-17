@@ -153,6 +153,14 @@ class TaskCreate(BaseModel):
     issue_number: int = Field(gt=0)
 
 
+class TaskRunSummary(BaseModel):
+    """Execution summary of a task's latest run."""
+
+    llm_calls: int = 0
+    tokens: int = 0
+    model: str | None = None
+
+
 class TaskRead(BaseModel):
     """Serialized task state."""
 
@@ -170,6 +178,7 @@ class TaskRead(BaseModel):
     idempotency_key: str
     created_at: datetime
     updated_at: datetime
+    run_summary: TaskRunSummary | None = None
 
 
 class EventRead(BaseModel):

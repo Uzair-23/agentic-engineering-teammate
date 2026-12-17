@@ -13,6 +13,7 @@ from app.schemas.api import (
     RepositoryRead,
     TaskCreate,
     TaskRead,
+    TaskRunSummary,
     UserRead,
     WebhookAckResponse,
 )
@@ -30,6 +31,7 @@ __all__ = [
     "RepositoryRead",
     "TaskCreate",
     "TaskRead",
+    "TaskRunSummary",
     "UserRead",
     "WebhookAckResponse",
 ]

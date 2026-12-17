@@ -20,6 +20,12 @@ export interface PaginatedResponse<T> {
   offset: number;
 }
 
+export interface TaskRunSummary {
+  llm_calls: number;
+  tokens: number;
+  model?: string | null;
+}
+
 export interface Task {
   id: string;
   repository_id: string;
@@ -33,6 +39,59 @@ export interface Task {
   idempotency_key: string;
   created_at: string;
   updated_at: string;
+  run_summary?: TaskRunSummary | null;
+}
+
+export type InvestigationOutcome =
+  | "investigated"
+  | "needs_clarification"
+  | "out_of_scope";
+
+export interface RelevantFile {
+  path: string;
+  reason: string;
+}
+
+export interface CodeEvidence {
+  id: string;
+  path: string;
+  start_line: number;
+  end_line: number;
+  snippet: string;
+  verified: boolean;
+}
+
+export interface InvestigationFact {
+  statement: string;
+  evidence_ids: string[];
+}
+
+export interface InvestigationHypothesis {
+  description: string;
+  evidence_ids: string[];
+  confidence: number;
+}
+
+export interface InvestigationRunMetadata {
+  llm_calls: number;
+  tokens: number;
+  model: string;
+  prompt_version: string;
+  commit_sha?: string | null;
+}
+
+export interface InvestigationReport {
+  outcome: InvestigationOutcome;
+  issue_summary: string;
+  expected_behavior: string;
+  observed_behavior: string;
+  relevant_files: RelevantFile[];
+  evidence: CodeEvidence[];
+  facts: InvestigationFact[];
+  hypotheses: InvestigationHypothesis[];
+  missing_information: string[];
+  recommended_next_step: string;
+  metadata: InvestigationRunMetadata;
 }
 
 export interface Repository {
@@ -359,5 +418,17 @@ export function listTaskEvents(
   });
   return requestJson<PaginatedResponse<AgentEvent>>(
     `/api/v1/tasks/${encodeURIComponent(taskId)}/events?${params.toString()}`,
+  );
+}
+
+export function cancelTask(taskId: string): Promise<Task> {
+  return requestJson<Task>(`/api/v1/tasks/${encodeURIComponent(taskId)}/cancel`, {
+    method: "POST",
+  });
+}
+
+export function getTaskInvestigation(taskId: string): Promise<InvestigationReport> {
+  return requestJson<InvestigationReport>(
+    `/api/v1/tasks/${encodeURIComponent(taskId)}/investigation`,
   );
 }
