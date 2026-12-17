@@ -26,6 +26,73 @@ export interface TaskRunSummary {
   model?: string | null;
 }
 
+export interface TaskCodingSummary {
+  files_changed: number;
+  lines_added: number;
+  lines_removed: number;
+  static_checks_passed: boolean | null;
+  sandbox_duration_ms: number | null;
+}
+
+export interface CodeDiffFileStat {
+  path: string;
+  insertions: number;
+  deletions: number;
+  status: string;
+}
+
+export interface StaticCheckEntry {
+  command: string;
+  exit_code: number;
+  stdout: string;
+  stderr: string;
+  duration_ms: number;
+  timed_out: boolean;
+  oom_killed: boolean;
+  truncated: boolean;
+}
+
+export interface StaticCheckReport {
+  passed: boolean;
+  checks: StaticCheckEntry[];
+  changed_python_files: string[];
+  content_hash: string;
+}
+
+export interface TaskDiffRead {
+  artifact_id: string;
+  run_id: string;
+  created_at: string;
+  base_sha: string;
+  branch_name: string;
+  files_changed: number;
+  lines_added: number;
+  lines_removed: number;
+  files: CodeDiffFileStat[];
+  diff_text: string;
+  truncated: boolean;
+  content_hash: string;
+  static_check_report: StaticCheckReport | null;
+}
+
+export interface ToolExecutionRead {
+  id: string;
+  run_id: string;
+  tool_name: string;
+  operation: string | null;
+  command: string | null;
+  target_paths: string[];
+  status: string;
+  exit_code: number | null;
+  stdout: string;
+  stderr: string;
+  output_truncated: boolean;
+  duration_ms: number | null;
+  resource_usage: Record<string, unknown> | null;
+  error_code: string | null;
+  created_at: string;
+}
+
 export interface Task {
   id: string;
   repository_id: string;
@@ -40,6 +107,7 @@ export interface Task {
   created_at: string;
   updated_at: string;
   run_summary?: TaskRunSummary | null;
+  coding_summary?: TaskCodingSummary | null;
 }
 
 export type InvestigationOutcome =
@@ -570,5 +638,25 @@ export function decideTaskPlan(
       method: "POST",
       body: JSON.stringify(payload),
     },
+  );
+}
+
+export function getTaskDiff(taskId: string): Promise<TaskDiffRead> {
+  return requestJson<TaskDiffRead>(
+    `/api/v1/tasks/${encodeURIComponent(taskId)}/diff`,
+  );
+}
+
+export function listTaskExecutions(
+  taskId: string,
+  limit = 100,
+  offset = 0,
+): Promise<PaginatedResponse<ToolExecutionRead>> {
+  const params = new URLSearchParams({
+    limit: String(limit),
+    offset: String(offset),
+  });
+  return requestJson<PaginatedResponse<ToolExecutionRead>>(
+    `/api/v1/tasks/${encodeURIComponent(taskId)}/executions?${params.toString()}`,
   );
 }

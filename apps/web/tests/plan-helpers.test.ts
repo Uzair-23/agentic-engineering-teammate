@@ -83,6 +83,10 @@ test("getPollIntervalMs polls every 10s while awaiting plan approval and 3s whil
   );
   assert.equal(
     getPollIntervalMs({ status: "PLANNING_APPROVED", current_stage: "planning_approved" }),
+    FAST_POLL_INTERVAL_MS,
+  );
+  assert.equal(
+    getPollIntervalMs({ status: "CODING", current_stage: "coding_complete" }),
     null,
   );
   assert.equal(

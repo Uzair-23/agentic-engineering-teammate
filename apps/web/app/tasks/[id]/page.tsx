@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useParams } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { CodingReviewSection } from "@/components/coding-review-section";
 import { PlanReviewSection } from "@/components/plan-review-section";
 import { StatusBadge } from "@/components/status-badge";
 import {
@@ -10,17 +11,25 @@ import {
   cancelTask,
   decideTaskPlan,
   getTask,
+  getTaskDiff,
   getTaskInvestigation,
   getTaskPlan,
   listTaskEvents,
+  listTaskExecutions,
   type AgentEvent,
   type ApiPlanDecision,
   type CodeEvidence,
   type InvestigationReport,
   type PlanVersionRead,
   type Task,
+  type TaskDiffRead,
   type TaskPlanRead,
+  type ToolExecutionRead,
 } from "@/lib/api";
+import {
+  formatDurationMs,
+  shouldFetchCodingArtifacts,
+} from "@/lib/coding-helpers";
 import {
   APPROVAL_POLL_INTERVAL_MS,
   canCancelTaskStatus,
@@ -34,6 +43,7 @@ const REPORT_READY_STAGES = new Set<string>([
   "plan_validated",
   "await_plan_approval",
   "planning_approved",
+  "coding_complete",
   "needs_clarification",
   "out_of_scope",
 ]);
@@ -117,7 +127,7 @@ function describeEvent(event: AgentEvent): TimelineEntry {
         title: `Stage: ${formatStageLabel(toStage ?? node ?? "transition")}`,
         detail: statusText ? `${transition} (${statusText})` : transition,
         tone:
-          toStage === "investigation_complete"
+          toStage === "investigation_complete" || toStage === "coding_complete"
             ? "success"
             : toStage === "needs_clarification"
               ? "rate_limit"
@@ -248,6 +258,90 @@ function describeEvent(event: AgentEvent): TimelineEntry {
         title: "Plan approval expired",
         detail: "Approval window timed out without action.",
         tone: "error",
+      };
+    case "plan_approval_verified": {
+      const version = readNumber(payload, "plan_version");
+      return {
+        title: "Plan approval verified",
+        detail:
+          version !== null
+            ? `Verified approved plan v${version} before creating sandbox.`
+            : "Verified approved implementation plan.",
+        tone: "success",
+      };
+    }
+    case "sandbox_created": {
+      const branch = readString(payload, "branch_name");
+      const sha = readString(payload, "base_commit");
+      return {
+        title: "Sandbox created",
+        detail:
+          branch && sha
+            ? `Branch ${branch} at ${sha.slice(0, 12)}`
+            : "Isolated container started with network disabled.",
+        tone: "default",
+      };
+    }
+    case "edits_generated": {
+      const editCount = readNumber(payload, "edit_count");
+      return {
+        title: "Edits generated",
+        detail:
+          editCount !== null
+            ? `Generated ${editCount} structured file edit${editCount === 1 ? "" : "s"}.`
+            : "Generated structured file edits.",
+        tone: "default",
+      };
+    }
+    case "edits_applied": {
+      const modified = Array.isArray(payload["modified_files"])
+        ? payload["modified_files"].length
+        : 0;
+      const created = Array.isArray(payload["created_files"])
+        ? payload["created_files"].length
+        : 0;
+      return {
+        title: "Edits applied in sandbox",
+        detail: `Modified ${modified} file(s), created ${created} file(s).`,
+        tone: "success",
+      };
+    }
+    case "diff_inspected": {
+      const filesChanged = readNumber(payload, "files_changed");
+      const insertions = readNumber(payload, "insertions");
+      const deletions = readNumber(payload, "deletions");
+      return {
+        title: "Diff inspected",
+        detail:
+          filesChanged !== null && insertions !== null && deletions !== null
+            ? `${filesChanged} file(s) changed (+${insertions} / -${deletions}); secret scan passed.`
+            : "Verified diff scope and secret scan.",
+        tone: "success",
+      };
+    }
+    case "static_checks_completed": {
+      const passed = payload["passed"] === true;
+      const count = readNumber(payload, "checks_run");
+      return {
+        title: passed ? "Static checks passed" : "Static checks reported issues",
+        detail:
+          count !== null
+            ? `Ran ${count} allowlisted check command${count === 1 ? "" : "s"}.`
+            : "Completed static checks.",
+        tone: passed ? "success" : "rate_limit",
+      };
+    }
+    case "coding_completed":
+      return {
+        title: "Coding completed",
+        detail: "Code changes ready. Testing comes in a later phase.",
+        tone: "success",
+      };
+    case "sandbox_destroyed":
+      return {
+        title: "Sandbox destroyed",
+        detail: "Removed disposable container and workspace volume.",
+        tone: "default",
       };
     default: {
       const toolName = readString(payload, "tool_name") ?? readString(payload, "tool");
@@ -385,6 +479,14 @@ function TaskDetailContent({ taskId }: { taskId: string }) {
     useState<ApiPlanDecision | null>(null);
   const [decisionError, setDecisionError] = useState<string | null>(null);
 
+  const [diffData, setDiffData] = useState<TaskDiffRead | null>(null);
+  const [diffLoading, setDiffLoading] = useState<boolean>(false);
+  const [diffError, setDiffError] = useState<string | null>(null);
+  const [diffChecked, setDiffChecked] = useState<boolean>(false);
+  const [executions, setExecutions] = useState<ToolExecutionRead[]>([]);
+  const [executionsLoading, setExecutionsLoading] = useState<boolean>(false);
+  const [executionsError, setExecutionsError] = useState<string | null>(null);
+
   const [isCancelling, setIsCancelling] = useState<boolean>(false);
   const [cancelError, setCancelError] = useState<string | null>(null);
   const [refreshNonce, setRefreshNonce] = useState<number>(0);
@@ -420,6 +522,46 @@ function TaskDetailContent({ taskId }: { taskId: string }) {
         setPlanChecked(true);
       }
     }
+  }, []);
+
+  const fetchCodingOutputs = useCallback(async (id: string) => {
+    setDiffLoading(true);
+    setExecutionsLoading(true);
+    setDiffError(null);
+    setExecutionsError(null);
+
+    const [diffResult, execResult] = await Promise.allSettled([
+      getTaskDiff(id),
+      listTaskExecutions(id, 100, 0),
+    ]);
+    if (!mountedRef.current) {
+      return;
+    }
+
+    if (diffResult.status === "fulfilled") {
+      setDiffData(diffResult.value);
+    } else if (diffResult.reason instanceof ApiError && diffResult.reason.status === 404) {
+      setDiffData(null);
+    } else {
+      setDiffError(
+        diffResult.reason instanceof Error
+          ? diffResult.reason.message
+          : "Failed to load code diff",
+      );
+    }
+    setDiffLoading(false);
+    setDiffChecked(true);
+
+    if (execResult.status === "fulfilled") {
+      setExecutions(execResult.value.items);
+    } else {
+      setExecutionsError(
+        execResult.reason instanceof Error
+          ? execResult.reason.message
+          : "Failed to load execution logs",
+      );
+    }
+    setExecutionsLoading(false);
   }, []);
 
   const fetchInvestigation = useCallback(async (id: string) => {
@@ -506,6 +648,10 @@ function TaskDetailContent({ taskId }: { taskId: string }) {
           void fetchPlan(taskId);
         }
 
+        if (shouldFetchCodingArtifacts(taskData)) {
+          void fetchCodingOutputs(taskId);
+        }
+
         const nextInterval = getPollIntervalMs(taskData);
         if (nextInterval !== null) {
           setNextPollDelayMs(nextInterval);
@@ -554,7 +700,7 @@ function TaskDetailContent({ taskId }: { taskId: string }) {
         timerRef.current = null;
       }
     };
-  }, [taskId, refreshNonce, fetchInvestigation, fetchPlan]);
+  }, [taskId, refreshNonce, fetchInvestigation, fetchPlan, fetchCodingOutputs]);
 
   async function handleCancel() {
     if (!task || isCancelling) {
@@ -599,6 +745,9 @@ function TaskDetailContent({ taskId }: { taskId: string }) {
       void fetchInvestigation(taskId);
     }
     void fetchPlan(taskId);
+    if (task && shouldFetchCodingArtifacts(task)) {
+      void fetchCodingOutputs(taskId);
+    }
   }
 
   async function handlePlanDecision(
@@ -830,6 +979,38 @@ function TaskDetailContent({ taskId }: { taskId: string }) {
                 {runSummary.model ?? "—"}
               </div>
             </div>
+            {task.coding_summary && (
+              <>
+                <div>
+                  <div className="text-zinc-400">Files changed</div>
+                  <div className="mt-0.5 font-mono text-sm font-semibold text-zinc-100">
+                    {task.coding_summary.files_changed}{" "}
+                    <span className="text-xs font-normal text-emerald-300">
+                      +{task.coding_summary.lines_added}
+                    </span>{" "}
+                    <span className="text-xs font-normal text-rose-300">
+                      -{task.coding_summary.lines_removed}
+                    </span>
+                  </div>
+                </div>
+                <div>
+                  <div className="text-zinc-400">Static checks</div>
+                  <div className="mt-0.5 font-mono text-xs font-semibold text-zinc-100">
+                    {task.coding_summary.static_checks_passed === true
+                      ? "Passed"
+                      : task.coding_summary.static_checks_passed === false
+                        ? "Issues"
+                        : "—"}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-zinc-400">Sandbox time</div>
+                  <div className="mt-0.5 font-mono text-xs font-semibold text-zinc-100">
+                    {formatDurationMs(task.coding_summary.sandbox_duration_ms)}
+                  </div>
+                </div>
+              </>
+            )}
           </div>
         </div>
 
@@ -851,6 +1032,18 @@ function TaskDetailContent({ taskId }: { taskId: string }) {
         decisionError={decisionError}
         onRetryLoad={() => void fetchPlan(task.id)}
         onSubmitDecision={handlePlanDecision}
+      />
+
+      <CodingReviewSection
+        task={task}
+        diffData={diffData}
+        diffLoading={diffLoading}
+        diffError={diffError}
+        diffChecked={diffChecked}
+        executions={executions}
+        executionsLoading={executionsLoading}
+        executionsError={executionsError}
+        onRetry={() => void fetchCodingOutputs(task.id)}
       />
 
       <div className="grid gap-6 lg:grid-cols-3">

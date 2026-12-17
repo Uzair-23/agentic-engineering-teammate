@@ -5,9 +5,10 @@ export const PLAN_REVISION_COMMENT_MAX_CHARS = 2000;
 export const FAST_POLL_INTERVAL_MS = 3000;
 export const APPROVAL_POLL_INTERVAL_MS = 10000;
 
-const FINAL_INVESTIGATION_STAGES = new Set<string>([
+const FINAL_STAGE_NAMES = new Set<string>([
   "needs_clarification",
   "out_of_scope",
+  "coding_complete",
   "failed",
   "cancelled",
 ]);
@@ -16,8 +17,13 @@ export function getPollIntervalMs(task: Pick<Task, "status" | "current_stage">):
   if (task.status === "AWAITING_PLAN_APPROVAL") {
     return APPROVAL_POLL_INTERVAL_MS;
   }
-  if (task.status === "QUEUED" || task.status === "ANALYZING") {
-    if (task.current_stage && FINAL_INVESTIGATION_STAGES.has(task.current_stage)) {
+  if (
+    task.status === "QUEUED" ||
+    task.status === "ANALYZING" ||
+    task.status === "PLANNING_APPROVED" ||
+    task.status === "CODING"
+  ) {
+    if (task.current_stage && FINAL_STAGE_NAMES.has(task.current_stage)) {
       return null;
     }
     return FAST_POLL_INTERVAL_MS;
@@ -30,7 +36,9 @@ export function canCancelTaskStatus(status: TaskStatus): boolean {
     status === "CREATED" ||
     status === "QUEUED" ||
     status === "ANALYZING" ||
-    status === "AWAITING_PLAN_APPROVAL"
+    status === "AWAITING_PLAN_APPROVAL" ||
+    status === "PLANNING_APPROVED" ||
+    status === "CODING"
   );
 }
 
