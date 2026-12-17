@@ -3,50 +3,43 @@
 import Link from "next/link";
 import { useParams } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { PlanReviewSection } from "@/components/plan-review-section";
 import { StatusBadge } from "@/components/status-badge";
 import {
   ApiError,
   cancelTask,
+  decideTaskPlan,
   getTask,
   getTaskInvestigation,
+  getTaskPlan,
   listTaskEvents,
   type AgentEvent,
+  type ApiPlanDecision,
   type CodeEvidence,
   type InvestigationReport,
+  type PlanVersionRead,
   type Task,
+  type TaskPlanRead,
 } from "@/lib/api";
+import {
+  APPROVAL_POLL_INTERVAL_MS,
+  canCancelTaskStatus,
+  getPollIntervalMs,
+  mapPlanDecisionError,
+} from "@/lib/plan-helpers";
 
-const BASE_POLL_INTERVAL_MS = 3000;
 const MAX_BACKOFF_INTERVAL_MS = 30000;
-const FINAL_INVESTIGATION_STAGES = new Set<string>([
-  "investigation_complete",
-  "needs_clarification",
-  "out_of_scope",
-  "failed",
-  "cancelled",
-]);
 const REPORT_READY_STAGES = new Set<string>([
   "investigation_complete",
+  "plan_validated",
+  "await_plan_approval",
+  "planning_approved",
   "needs_clarification",
   "out_of_scope",
 ]);
 
 function isPollingActive(task: Task): boolean {
-  if (task.status !== "QUEUED" && task.status !== "ANALYZING") {
-    return false;
-  }
-  if (task.current_stage && FINAL_INVESTIGATION_STAGES.has(task.current_stage)) {
-    return false;
-  }
-  return true;
-}
-
-function canCancelTask(task: Task): boolean {
-  return (
-    task.status === "CREATED" ||
-    task.status === "QUEUED" ||
-    task.status === "ANALYZING"
-  );
+  return getPollIntervalMs(task) !== null;
 }
 
 function safeHttpUrl(url: string | null | undefined): string | null {
@@ -192,6 +185,70 @@ function describeEvent(event: AgentEvent): TimelineEntry {
         tone: "error",
       };
     }
+    case "plan_generated": {
+      const version = readNumber(payload, "plan_version");
+      const isRepair = payload["is_repair"] === true;
+      return {
+        title: isRepair ? "Plan repaired" : "Plan generated",
+        detail: version !== null ? `Generated plan v${version}.` : "Generated plan.",
+        tone: "default",
+      };
+    }
+    case "plan_validated": {
+      const valid = payload["valid"] === true;
+      const version = readNumber(payload, "plan_version");
+      return {
+        title: valid ? "Plan validated" : "Plan validation failed",
+        detail:
+          version !== null
+            ? `Plan v${version} ${valid ? "passed" : "failed"} deterministic checks.`
+            : "Completed deterministic plan validation.",
+        tone: valid ? "success" : "error",
+      };
+    }
+    case "approval_requested": {
+      const version = readNumber(payload, "plan_version");
+      return {
+        title: "Plan approval requested",
+        detail:
+          version !== null
+            ? `Waiting for human decision on plan v${version}.`
+            : "Waiting for human approval.",
+        tone: "rate_limit",
+      };
+    }
+    case "plan_decision_recorded": {
+      const decision = readString(payload, "decision");
+      return {
+        title: "Plan decision recorded",
+        detail: decision ? `Decision: ${formatStageLabel(decision)}.` : "Recorded decision.",
+        tone: "default",
+      };
+    }
+    case "plan_approved":
+      return {
+        title: "Plan approved",
+        detail: "Plan approved. Coding starts in a later phase.",
+        tone: "success",
+      };
+    case "plan_rejected":
+      return {
+        title: "Plan rejected",
+        detail: readString(payload, "comment") ?? "Plan rejected by reviewer.",
+        tone: "cancelled",
+      };
+    case "plan_revision_requested":
+      return {
+        title: "Plan revision requested",
+        detail: readString(payload, "comment") ?? "Generating revised plan.",
+        tone: "rate_limit",
+      };
+    case "approval_expired":
+      return {
+        title: "Plan approval expired",
+        detail: "Approval window timed out without action.",
+        tone: "error",
+      };
     default: {
       const toolName = readString(payload, "tool_name") ?? readString(payload, "tool");
       if (toolName) {
@@ -320,6 +377,14 @@ function TaskDetailContent({ taskId }: { taskId: string }) {
   const [reportError, setReportError] = useState<string | null>(null);
   const [reportChecked, setReportChecked] = useState<boolean>(false);
 
+  const [planData, setPlanData] = useState<TaskPlanRead | null>(null);
+  const [planLoading, setPlanLoading] = useState<boolean>(false);
+  const [planError, setPlanError] = useState<string | null>(null);
+  const [planChecked, setPlanChecked] = useState<boolean>(false);
+  const [submittingDecision, setSubmittingDecision] =
+    useState<ApiPlanDecision | null>(null);
+  const [decisionError, setDecisionError] = useState<string | null>(null);
+
   const [isCancelling, setIsCancelling] = useState<boolean>(false);
   const [cancelError, setCancelError] = useState<string | null>(null);
   const [refreshNonce, setRefreshNonce] = useState<number>(0);
@@ -328,6 +393,34 @@ function TaskDetailContent({ taskId }: { taskId: string }) {
   const mountedRef = useRef<boolean>(true);
   const reportLoadedRef = useRef<boolean>(false);
   const hasLoadedTaskRef = useRef<boolean>(false);
+
+  const fetchPlan = useCallback(async (id: string) => {
+    setPlanLoading(true);
+    setPlanError(null);
+    try {
+      const data = await getTaskPlan(id);
+      if (!mountedRef.current) {
+        return;
+      }
+      setPlanData(data);
+    } catch (err) {
+      if (!mountedRef.current) {
+        return;
+      }
+      if (err instanceof ApiError && err.status === 404) {
+        setPlanData(null);
+      } else {
+        setPlanError(
+          err instanceof Error ? err.message : "Failed to load implementation plan",
+        );
+      }
+    } finally {
+      if (mountedRef.current) {
+        setPlanLoading(false);
+        setPlanChecked(true);
+      }
+    }
+  }, []);
 
   const fetchInvestigation = useCallback(async (id: string) => {
     setReportLoading(true);
@@ -399,11 +492,26 @@ function TaskDetailContent({ taskId }: { taskId: string }) {
           void fetchInvestigation(taskId);
         }
 
-        if (isPollingActive(taskData)) {
-          setNextPollDelayMs(BASE_POLL_INTERVAL_MS);
+        const shouldFetchPlan =
+          taskData.status === "AWAITING_PLAN_APPROVAL" ||
+          taskData.status === "PLANNING_APPROVED" ||
+          taskData.current_stage === "await_plan_approval" ||
+          taskData.current_stage === "planning_revision" ||
+          taskData.current_stage === "planning_approved" ||
+          taskData.failure_reason === "PLAN_INVALID" ||
+          taskData.failure_reason === "PLAN_REJECTED" ||
+          taskData.failure_reason === "APPROVAL_EXPIRED";
+
+        if (shouldFetchPlan) {
+          void fetchPlan(taskId);
+        }
+
+        const nextInterval = getPollIntervalMs(taskData);
+        if (nextInterval !== null) {
+          setNextPollDelayMs(nextInterval);
           timerRef.current = setTimeout(() => {
             void runPoll(false);
-          }, BASE_POLL_INTERVAL_MS);
+          }, nextInterval);
         } else {
           setNextPollDelayMs(null);
         }
@@ -424,7 +532,7 @@ function TaskDetailContent({ taskId }: { taskId: string }) {
         const exponent = Math.min(consecutiveErrors - 1, 4);
         const delayMs = Math.min(
           MAX_BACKOFF_INTERVAL_MS,
-          BASE_POLL_INTERVAL_MS * 2 ** exponent,
+          APPROVAL_POLL_INTERVAL_MS * 2 ** Math.max(0, exponent - 1),
         );
         setPollError(
           `${message}. Backing off — retrying in ${Math.round(delayMs / 1000)}s.`,
@@ -446,7 +554,7 @@ function TaskDetailContent({ taskId }: { taskId: string }) {
         timerRef.current = null;
       }
     };
-  }, [taskId, refreshNonce, fetchInvestigation]);
+  }, [taskId, refreshNonce, fetchInvestigation, fetchPlan]);
 
   async function handleCancel() {
     if (!task || isCancelling) {
@@ -489,6 +597,46 @@ function TaskDetailContent({ taskId }: { taskId: string }) {
     setRefreshNonce((prev) => prev + 1);
     if (!reportLoadedRef.current) {
       void fetchInvestigation(taskId);
+    }
+    void fetchPlan(taskId);
+  }
+
+  async function handlePlanDecision(
+    decision: ApiPlanDecision,
+    viewedVersion: PlanVersionRead,
+    comment: string | null,
+  ) {
+    if (!task || submittingDecision !== null) {
+      return;
+    }
+    setSubmittingDecision(decision);
+    setDecisionError(null);
+    try {
+      await decideTaskPlan(task.id, {
+        decision,
+        plan_version: viewedVersion.version,
+        plan_hash: viewedVersion.content_hash,
+        comment,
+      });
+      if (!mountedRef.current) {
+        return;
+      }
+      setRefreshNonce((prev) => prev + 1);
+      await Promise.all([fetchPlan(task.id), getTask(task.id).then(setTask)]);
+    } catch (err) {
+      if (!mountedRef.current) {
+        return;
+      }
+      const mapped = mapPlanDecisionError(err);
+      setDecisionError(mapped.message);
+      if (mapped.shouldRefresh) {
+        setRefreshNonce((prev) => prev + 1);
+        void fetchPlan(task.id);
+      }
+    } finally {
+      if (mountedRef.current) {
+        setSubmittingDecision(null);
+      }
     }
   }
 
@@ -604,7 +752,7 @@ function TaskDetailContent({ taskId }: { taskId: string }) {
           >
             Refresh
           </button>
-          {canCancelTask(task) && (
+          {canCancelTaskStatus(task.status) && (
             <button
               type="button"
               onClick={() => void handleCancel()}
@@ -693,8 +841,23 @@ function TaskDetailContent({ taskId }: { taskId: string }) {
         )}
       </section>
 
+      <PlanReviewSection
+        task={task}
+        planData={planData}
+        planLoading={planLoading}
+        planError={planError}
+        planChecked={planChecked}
+        submittingAction={submittingDecision}
+        decisionError={decisionError}
+        onRetryLoad={() => void fetchPlan(task.id)}
+        onSubmitDecision={handlePlanDecision}
+      />
+
       <div className="grid gap-6 lg:grid-cols-3">
-        <section className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-6 lg:col-span-2">
+        <section
+          id="investigation-report"
+          className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-6 lg:col-span-2"
+        >
           <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
             <h2 className="text-lg font-semibold text-zinc-100">
               Investigation Report

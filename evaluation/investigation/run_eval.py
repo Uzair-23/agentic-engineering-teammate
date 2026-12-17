@@ -37,17 +37,20 @@ from app.services.issue_snapshot import build_issue_snapshot  # noqa: E402
 from checkout.askpass import build_git_env  # noqa: E402
 from github_client import GitHubClient, GitHubClientConfig  # noqa: E402
 from redis.asyncio import Redis  # noqa: E402
-from shared_schemas import InvestigationOutcome, InvestigationReport  # noqa: E402
+from shared_schemas import InvestigationOutcome, InvestigationReport, PlanArtifactMetadata  # noqa: E402
 from sqlalchemy import select  # noqa: E402
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine  # noqa: E402
 
 from core.config import WorkerSettings, load_worker_settings  # noqa: E402
 from llm import RateLimitExceededError, RedisDailyQuotaStore, create_router  # noqa: E402
+from policies.command_policy import is_allowed_command  # noqa: E402
 from prompts.investigation import PROMPT_VERSION  # noqa: E402
+from prompts.planning import PROMPT_VERSION as PLANNING_PROMPT_VERSION  # noqa: E402
 from worker.runner import run_investigation_async  # noqa: E402
 
 CaseRunStatus = Literal["completed", "failed", "quota_exhausted"]
 QuotaLimitKind = Literal["tpd_exhausted", "rpd_exhausted"]
+EvalStage = Literal["investigation", "plan"]
 
 _QUOTA_FAILURE_REASONS = frozenset({"RATE_LIMIT_TPD_EXHAUSTED", "RATE_LIMIT_RPD_EXHAUSTED"})
 _DEFAULT_DATASET_PATH = _REPO_ROOT / "evaluation" / "investigation_cases.json"
@@ -75,6 +78,25 @@ class EvalDataset(BaseModel):
     cases: list[EvalCase] = Field(min_length=1)
 
 
+class PlanCaseMetrics(BaseModel):
+    """Deterministic plan evaluation metrics for cases with expected_outcome='investigated'."""
+
+    plan_present: bool
+    valid_first_attempt: bool
+    valid_after_repair: bool
+    repair_attempts: int = 0
+    expected_files_hits: int = 0
+    expected_files_total: int = 0
+    files_to_change_recall: float | None = None
+    allowed_test_commands: int = 0
+    total_test_commands: int = 0
+    allowed_commands_share: float | None = None
+    steps_count: int = 0
+    files_to_change_count: int = 0
+    plan_llm_calls: int = 0
+    plan_tokens: int = 0
+
+
 class CaseMetrics(BaseModel):
     """Deterministic scoring and telemetry for one case evaluation run."""
 
@@ -83,6 +105,7 @@ class CaseMetrics(BaseModel):
     commit_sha: str
     prompt_version: str
     model: str
+    stage: EvalStage = "investigation"
     status: CaseRunStatus
     task_id: str | None = None
     run_id: str | None = None
@@ -101,6 +124,7 @@ class CaseMetrics(BaseModel):
     tokens: int = 0
     latency_ms: float = 0.0
     failure_reason: str | None = None
+    plan_metrics: PlanCaseMetrics | None = None
     recorded_at: str
 
 
@@ -133,6 +157,21 @@ class ModelAggregateMetrics(BaseModel):
     total_llm_calls: int
     total_tokens: int
     mean_latency_ms: float | None = None
+    plan_applicable_cases: int = 0
+    plan_valid_first_attempt_count: int = 0
+    plan_valid_after_repair_count: int = 0
+    plan_expected_files_hits_total: int = 0
+    plan_expected_files_total: int = 0
+    plan_files_recall_applicable_cases: int = 0
+    plan_files_recall_micro: float | None = None
+    plan_files_recall_macro: float | None = None
+    plan_allowed_commands_total: int = 0
+    plan_total_commands_total: int = 0
+    plan_allowed_commands_share: float | None = None
+    plan_mean_steps: float | None = None
+    plan_mean_files: float | None = None
+    plan_total_llm_calls: int = 0
+    plan_total_tokens: int = 0
 
 
 class EvalStore(BaseModel):
@@ -151,6 +190,9 @@ class PipelineCaseOutcome(BaseModel):
     run_id: str | None = None
     commit_sha: str
     report: InvestigationReport | None = None
+    plan_metadata: PlanArtifactMetadata | None = None
+    plan_llm_calls: int = 0
+    plan_tokens: int = 0
     llm_calls: int = 0
     tokens: int = 0
     latency_ms: float = 0.0
@@ -283,6 +325,68 @@ def save_eval_store(results_path: Path, store: EvalStore) -> None:
     tmp_path.replace(results_path)
 
 
+def score_case_plan(
+    case: EvalCase,
+    plan_metadata: PlanArtifactMetadata | None,
+    *,
+    plan_llm_calls: int = 0,
+    plan_tokens: int = 0,
+) -> PlanCaseMetrics:
+    """Deterministically score an implementation plan for an investigated case."""
+    expected_norm = [normalize_repo_path(p) for p in case.expected_files if p.strip()]
+    expected_set = set(dict.fromkeys(expected_norm))
+
+    if plan_metadata is None:
+        return PlanCaseMetrics(
+            plan_present=False,
+            valid_first_attempt=False,
+            valid_after_repair=False,
+            repair_attempts=0,
+            expected_files_hits=0,
+            expected_files_total=len(expected_set),
+            files_to_change_recall=0.0 if expected_set else None,
+            allowed_test_commands=0,
+            total_test_commands=0,
+            allowed_commands_share=None,
+            steps_count=0,
+            files_to_change_count=0,
+            plan_llm_calls=plan_llm_calls,
+            plan_tokens=plan_tokens,
+        )
+
+    plan = plan_metadata.plan
+    validation = plan_metadata.validation
+    valid_after_repair = bool(validation.valid)
+    valid_first_attempt = valid_after_repair and validation.repair_attempts == 0
+
+    changed_paths = {
+        normalize_repo_path(item.path) for item in plan.files_to_change if item.path.strip()
+    }
+    hits = len(expected_set & changed_paths)
+    recall: float | None = hits / len(expected_set) if expected_set else None
+
+    total_cmds = len(plan.test_commands)
+    allowed_cmds = sum(1 for cmd in plan.test_commands if is_allowed_command(cmd))
+    cmd_share: float | None = allowed_cmds / total_cmds if total_cmds > 0 else None
+
+    return PlanCaseMetrics(
+        plan_present=True,
+        valid_first_attempt=valid_first_attempt,
+        valid_after_repair=valid_after_repair,
+        repair_attempts=validation.repair_attempts,
+        expected_files_hits=hits,
+        expected_files_total=len(expected_set),
+        files_to_change_recall=recall,
+        allowed_test_commands=allowed_cmds,
+        total_test_commands=total_cmds,
+        allowed_commands_share=cmd_share,
+        steps_count=len(plan.steps),
+        files_to_change_count=len(plan.files_to_change),
+        plan_llm_calls=plan_llm_calls,
+        plan_tokens=plan_tokens,
+    )
+
+
 def score_case_report(
     case: EvalCase,
     report: InvestigationReport,
@@ -295,6 +399,8 @@ def score_case_report(
     latency_ms: float,
     llm_calls: int | None = None,
     tokens: int | None = None,
+    stage: EvalStage = "investigation",
+    plan_metrics: PlanCaseMetrics | None = None,
 ) -> CaseMetrics:
     """Deterministically score a single InvestigationReport against an EvalCase."""
     expected_norm = [normalize_repo_path(p) for p in case.expected_files if p.strip()]
@@ -327,6 +433,7 @@ def score_case_report(
         commit_sha=resolved_commit,
         prompt_version=prompt_version,
         model=model,
+        stage=stage,
         status="completed",
         task_id=task_id,
         run_id=run_id,
@@ -345,6 +452,7 @@ def score_case_report(
         tokens=resolved_tokens,
         latency_ms=round(latency_ms, 2),
         failure_reason=None,
+        plan_metrics=plan_metrics,
         recorded_at=datetime.now(UTC).isoformat(),
     )
 
@@ -414,6 +522,41 @@ def aggregate_model_metrics(
         round(sum(e.latency_ms for e in completed) / len(completed), 2) if completed else None
     )
 
+    plan_entries = [e.plan_metrics for e in completed if e.plan_metrics is not None]
+    plan_applicable = len(plan_entries)
+    plan_valid_first = sum(1 for pm in plan_entries if pm.valid_first_attempt)
+    plan_valid_after = sum(1 for pm in plan_entries if pm.valid_after_repair)
+    plan_recall_entries = [pm for pm in plan_entries if pm.files_to_change_recall is not None]
+    plan_hits_total = sum(pm.expected_files_hits for pm in plan_recall_entries)
+    plan_exp_total = sum(pm.expected_files_total for pm in plan_recall_entries)
+    plan_recall_micro = plan_hits_total / plan_exp_total if plan_exp_total > 0 else None
+    plan_recall_macro = (
+        sum(
+            float(pm.files_to_change_recall)
+            for pm in plan_recall_entries
+            if pm.files_to_change_recall is not None
+        )
+        / len(plan_recall_entries)
+        if plan_recall_entries
+        else None
+    )
+    plan_allowed_cmds = sum(pm.allowed_test_commands for pm in plan_entries)
+    plan_total_cmds = sum(pm.total_test_commands for pm in plan_entries)
+    plan_cmd_share = plan_allowed_cmds / plan_total_cmds if plan_total_cmds > 0 else None
+    present_plans = [pm for pm in plan_entries if pm.plan_present]
+    plan_mean_steps = (
+        round(sum(pm.steps_count for pm in present_plans) / len(present_plans), 2)
+        if present_plans
+        else None
+    )
+    plan_mean_files = (
+        round(sum(pm.files_to_change_count for pm in present_plans) / len(present_plans), 2)
+        if present_plans
+        else None
+    )
+    plan_total_calls = sum(pm.plan_llm_calls for pm in plan_entries)
+    plan_total_tokens = sum(pm.plan_tokens for pm in plan_entries)
+
     return ModelAggregateMetrics(
         model=model,
         dataset=dataset.dataset,
@@ -441,6 +584,21 @@ def aggregate_model_metrics(
         total_llm_calls=total_calls,
         total_tokens=total_tokens,
         mean_latency_ms=mean_latency,
+        plan_applicable_cases=plan_applicable,
+        plan_valid_first_attempt_count=plan_valid_first,
+        plan_valid_after_repair_count=plan_valid_after,
+        plan_expected_files_hits_total=plan_hits_total,
+        plan_expected_files_total=plan_exp_total,
+        plan_files_recall_applicable_cases=len(plan_recall_entries),
+        plan_files_recall_micro=plan_recall_micro,
+        plan_files_recall_macro=plan_recall_macro,
+        plan_allowed_commands_total=plan_allowed_cmds,
+        plan_total_commands_total=plan_total_cmds,
+        plan_allowed_commands_share=plan_cmd_share,
+        plan_mean_steps=plan_mean_steps,
+        plan_mean_files=plan_mean_files,
+        plan_total_llm_calls=plan_total_calls,
+        plan_total_tokens=plan_total_tokens,
     )
 
 
@@ -592,6 +750,116 @@ def render_markdown_summary(dataset: EvalDataset, store: EvalStore) -> str:
     )
     lines.append("")
 
+    if any(aggregates[m].plan_applicable_cases > 0 for m in models):
+        lines.append(f"## Plan Evaluation (`--stage plan`) — `{dataset.dataset}`")
+        lines.append("")
+        lines.extend([header, separator])
+        lines.append(
+            _row(
+                "Plan cases evaluated (`expected_outcome=investigated`)",
+                [
+                    f"{aggregates[m].plan_applicable_cases}/{aggregates[m].dataset_total_cases}"
+                    for m in models
+                ],
+            )
+        )
+        lines.append(
+            _row(
+                "Validation pass rate (first attempt)",
+                [
+                    _fmt_ratio(
+                        aggregates[m].plan_valid_first_attempt_count,
+                        aggregates[m].plan_applicable_cases,
+                    )
+                    for m in models
+                ],
+            )
+        )
+        lines.append(
+            _row(
+                "Validation pass rate (after repair)",
+                [
+                    _fmt_ratio(
+                        aggregates[m].plan_valid_after_repair_count,
+                        aggregates[m].plan_applicable_cases,
+                    )
+                    for m in models
+                ],
+            )
+        )
+        lines.append(
+            _row(
+                "Expected files recall in `files_to_change` (micro)",
+                [
+                    _fmt_ratio(
+                        aggregates[m].plan_expected_files_hits_total,
+                        aggregates[m].plan_expected_files_total,
+                    )
+                    for m in models
+                ],
+            )
+        )
+        lines.append(
+            _row(
+                "Expected files recall in `files_to_change` (macro)",
+                [
+                    _fmt_macro(
+                        aggregates[m].plan_files_recall_macro,
+                        aggregates[m].plan_files_recall_applicable_cases,
+                    )
+                    for m in models
+                ],
+            )
+        )
+        lines.append(
+            _row(
+                "Allowlisted `test_commands` share",
+                [
+                    _fmt_ratio(
+                        aggregates[m].plan_allowed_commands_total,
+                        aggregates[m].plan_total_commands_total,
+                    )
+                    for m in models
+                ],
+            )
+        )
+        lines.append(
+            _row(
+                "Mean plan size (steps / files)",
+                [
+                    (
+                        f"{aggregates[m].plan_mean_steps:.1f} steps / "
+                        f"{aggregates[m].plan_mean_files:.1f} files "
+                        f"(n={aggregates[m].plan_applicable_cases})"
+                        if aggregates[m].plan_mean_steps is not None
+                        and aggregates[m].plan_mean_files is not None
+                        else "N/A (n=0)"
+                    )
+                    for m in models
+                ],
+            )
+        )
+        lines.append(
+            _row(
+                "Plan LLM calls",
+                [
+                    f"{aggregates[m].plan_total_llm_calls} "
+                    f"(n={aggregates[m].plan_applicable_cases})"
+                    for m in models
+                ],
+            )
+        )
+        lines.append(
+            _row(
+                "Plan tokens",
+                [
+                    f"{aggregates[m].plan_total_tokens} (n={aggregates[m].plan_applicable_cases})"
+                    for m in models
+                ],
+            )
+        )
+        lines.append("")
+
     for model in models:
         agg = aggregates[model]
         entries = _latest_entries_by_case(by_model[model])
@@ -706,6 +974,7 @@ async def execute_evaluation(
     limit: int | None = None,
     dry_run: bool = False,
     pace_seconds: float = 0.0,
+    stage: EvalStage = "investigation",
 ) -> EvalRunSummary:
     """Execute evaluation loop with caching, quota-exhaustion stop, and reporting."""
     selected = select_cases(dataset, case_ids=case_ids, limit=limit)
@@ -766,6 +1035,16 @@ async def execute_evaluation(
         cache_key = make_cache_key(case.id, effective_sha, prompt_version, model)
 
         if outcome.status == "completed" and outcome.report is not None:
+            plan_metrics = (
+                score_case_plan(
+                    case,
+                    outcome.plan_metadata,
+                    plan_llm_calls=outcome.plan_llm_calls,
+                    plan_tokens=outcome.plan_tokens,
+                )
+                if stage == "plan" and case.expected_outcome == "investigated"
+                else None
+            )
             metrics = score_case_report(
                 case,
                 outcome.report,
@@ -777,6 +1056,8 @@ async def execute_evaluation(
                 latency_ms=outcome.latency_ms,
                 llm_calls=outcome.llm_calls,
                 tokens=outcome.tokens,
+                stage=stage,
+                plan_metrics=plan_metrics,
             )
             store.results[cache_key] = metrics
         else:
@@ -786,6 +1067,7 @@ async def execute_evaluation(
                 commit_sha=effective_sha,
                 prompt_version=prompt_version,
                 model=model,
+                stage=stage,
                 status=outcome.status,
                 task_id=outcome.task_id,
                 run_id=outcome.run_id,
@@ -845,13 +1127,19 @@ async def _run_cli_live(args: argparse.Namespace) -> int:
     settings: WorkerSettings = load_worker_settings()
     output_dir = Path(args.output_dir)
     case_ids = args.cases.split(",") if args.cases else None
+    stage: EvalStage = args.stage
+    prompt_version = (
+        PROMPT_VERSION
+        if stage == "investigation"
+        else f"{PROMPT_VERSION}+{PLANNING_PROMPT_VERSION}"
+    )
 
     if args.dry_run:
         sha = args.commit_sha or "dry-run-head"
         summary = await execute_evaluation(
             dataset=dataset,
             model=settings.LLM_PRIMARY_MODEL,
-            prompt_version=PROMPT_VERSION,
+            prompt_version=prompt_version,
             commit_sha=sha,
             output_dir=output_dir,
             case_executor=_unused_dry_run_executor,
@@ -859,6 +1147,7 @@ async def _run_cli_live(args: argparse.Namespace) -> int:
             limit=args.limit,
             dry_run=True,
             pace_seconds=args.pace_seconds,
+            stage=stage,
         )
         print(
             f"[DRY RUN] dataset={summary.dataset} repo={owner}/{repo_name} "
@@ -958,7 +1247,7 @@ async def _run_cli_live(args: argparse.Namespace) -> int:
 
             task_id = uuid.uuid4()
             run_id = uuid.uuid4()
-            idem_key = f"eval:{case.id}:{target_sha}:{PROMPT_VERSION}:{model_name}:{run_id}"
+            idem_key = f"eval:{stage}:{case.id}:{target_sha}:{prompt_version}:{model_name}:{run_id}"
 
             async with session_factory() as session:
                 task = Task(
@@ -998,6 +1287,7 @@ async def _run_cli_live(args: argparse.Namespace) -> int:
                 )
                 await session.commit()
 
+            run_plan_stage = stage == "plan" and case.expected_outcome == "investigated"
             try:
                 await run_investigation_async(
                     str(task_id),
@@ -1007,7 +1297,7 @@ async def _run_cli_live(args: argparse.Namespace) -> int:
                     redis_client=redis_client,
                     github_client=github_client,
                     router=router,
-                    stop_after_investigation=True,
+                    stop_after_investigation=not run_plan_stage,
                 )
             except RateLimitExceededError as exc:
                 elapsed_ms = (time.perf_counter() - started) * 1000.0
@@ -1050,6 +1340,21 @@ async def _run_cli_live(args: argparse.Namespace) -> int:
                         .limit(1)
                     )
                 ).scalar_one_or_none()
+                plan_art = (
+                    (
+                        await session.execute(
+                            select(Artifact)
+                            .where(
+                                Artifact.run_id == run_id,
+                                Artifact.artifact_type == "implementation_plan",
+                            )
+                            .order_by(Artifact.created_at.desc())
+                            .limit(1)
+                        )
+                    ).scalar_one_or_none()
+                    if run_plan_stage
+                    else None
+                )
                 events = (
                     (await session.execute(select(AgentEvent).where(AgentEvent.run_id == run_id)))
                     .scalars()
@@ -1058,6 +1363,8 @@ async def _run_cli_live(args: argparse.Namespace) -> int:
 
             llm_calls = 0
             tokens = 0
+            plan_llm_calls = 0
+            plan_tokens = 0
             detected_quota: QuotaLimitKind | None = _quota_kind_from_reason(db_task.failure_reason)
             for ev in events:
                 if ev.event_type == "llm_call" and isinstance(ev.payload, dict):
@@ -1065,6 +1372,10 @@ async def _run_cli_live(args: argparse.Namespace) -> int:
                     total = ev.payload.get("total_tokens")
                     if isinstance(total, int | float):
                         tokens += int(total)
+                    if ev.payload.get("node") in {"create_plan", "repair_plan"}:
+                        plan_llm_calls += 1
+                        if isinstance(total, int | float):
+                            plan_tokens += int(total)
                 elif ev.event_type == "run_failed" and isinstance(ev.payload, dict):
                     detected_quota = detected_quota or _quota_kind_from_reason(
                         db_task.failure_reason,
@@ -1097,12 +1408,20 @@ async def _run_cli_live(args: argparse.Namespace) -> int:
                 )
 
             report = InvestigationReport.model_validate(report_art.artifact_metadata)
+            plan_meta = (
+                PlanArtifactMetadata.model_validate(plan_art.artifact_metadata)
+                if plan_art is not None
+                else None
+            )
             return PipelineCaseOutcome(
                 status="completed",
                 task_id=str(task_id),
                 run_id=str(run_id),
                 commit_sha=report.metadata.commit_sha or target_sha,
                 report=report,
+                plan_metadata=plan_meta,
+                plan_llm_calls=plan_llm_calls,
+                plan_tokens=plan_tokens,
                 llm_calls=llm_calls or report.metadata.llm_calls,
                 tokens=tokens or report.metadata.tokens,
                 latency_ms=elapsed_ms,
@@ -1111,7 +1430,7 @@ async def _run_cli_live(args: argparse.Namespace) -> int:
         summary = await execute_evaluation(
             dataset=dataset,
             model=settings.LLM_PRIMARY_MODEL,
-            prompt_version=PROMPT_VERSION,
+            prompt_version=prompt_version,
             commit_sha=commit_sha,
             output_dir=output_dir,
             case_executor=_execute_live_case,
@@ -1119,6 +1438,7 @@ async def _run_cli_live(args: argparse.Namespace) -> int:
             limit=args.limit,
             dry_run=False,
             pace_seconds=args.pace_seconds,
+            stage=stage,
         )
         print(
             f"Evaluation finished: dataset={summary.dataset} model={summary.model} "
@@ -1188,6 +1508,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--commit-sha",
         default=None,
         help="Optional commit SHA override for cache keys (defaults to remote HEAD SHA).",
+    )
+    parser.add_argument(
+        "--stage",
+        choices=("investigation", "plan"),
+        default="investigation",
+        help="Evaluation stage: 'investigation' (Phase 3) or 'plan' (Phase 4 planning).",
     )
     return parser
 

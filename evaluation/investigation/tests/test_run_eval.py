@@ -28,11 +28,19 @@ from app.models import (  # noqa: E402
 from checkout.service import CheckoutReport  # noqa: E402
 from shared_schemas import (  # noqa: E402
     CodeEvidence,
+    ImplementationPlan,
     InvestigationFact,
     InvestigationHypothesis,
     InvestigationReport,
     InvestigationRunMetadata,
+    PlanArtifactMetadata,
+    PlanFileChange,
+    PlanRisk,
+    PlanStep,
+    PlanTest,
+    PlanValidationResult,
     RelevantFile,
+    compute_plan_hash,
 )
 
 from core.config import WorkerSettings  # noqa: E402
@@ -41,10 +49,13 @@ from evaluation.investigation.run_eval import (  # noqa: E402
     EvalConfigurationError,
     EvalDataset,
     PipelineCaseOutcome,
+    aggregate_model_metrics,
     build_arg_parser,
     execute_evaluation,
     load_eval_store,
     parse_repo_full_name,
+    render_markdown_summary,
+    score_case_plan,
     score_case_report,
     select_cases,
 )
@@ -596,3 +607,183 @@ async def test_worker_runner_records_rate_limit_tpd_exhausted_reason(tmp_path: P
     failed_events = [payload for kind, payload in recorded_events if kind == "run_failed"]
     assert len(failed_events) == 1
     assert failed_events[0]["limit_kind"] == "tpd_exhausted"
+
+
+def _make_plan_meta(
+    *,
+    files: list[str],
+    commands: list[str],
+    valid: bool = True,
+    repair_attempts: int = 0,
+) -> PlanArtifactMetadata:
+    plan = ImplementationPlan(
+        objective="Fix target bug",
+        summary="Update code and add tests.",
+        steps=[
+            PlanStep(id="s1", type="inspect", description="Inspect code", files=files),
+            PlanStep(id="s2", type="modify", description="Modify code", files=files),
+            PlanStep(id="s3", type="test", description="Run pytest", files=["tests/test_x.py"]),
+        ],
+        files_to_change=[PlanFileChange(path=p, change="modify", reason="Fix") for p in files],
+        tests=[PlanTest(path="tests/test_x.py", action="update", description="Test fix")],
+        test_commands=commands,
+        risks=[PlanRisk(description="Regression", mitigation="Tests")],
+        assumptions=["Python 3.12"],
+    )
+    return PlanArtifactMetadata(
+        version=1,
+        plan=plan,
+        content_hash=compute_plan_hash(plan),
+        validation=PlanValidationResult(
+            valid=valid,
+            blocking_errors=[] if valid else ["bad path"],
+            warnings=[],
+            repair_attempts=repair_attempts,
+        ),
+        commit_sha="sha-aaa",
+        revision_round=0,
+    )
+
+
+def test_score_case_plan_and_cli_stage_flag() -> None:
+    parser = build_arg_parser()
+    parsed = parser.parse_args(["--stage", "plan"])
+    assert parsed.stage == "plan"
+    assert parser.parse_args([]).stage == "investigation"
+
+    case = EvalCase(
+        id="c1",
+        issue_number=1,
+        expected_outcome="investigated",
+        expected_files=["src/app/slicing.py", "tests/test_slicing.py"],
+    )
+    meta = _make_plan_meta(
+        files=["./src/app/slicing.py", "src/app/extra.py"],
+        commands=["pytest tests/test_slicing.py", "pytest; rm -rf /"],
+        valid=True,
+        repair_attempts=1,
+    )
+    pm = score_case_plan(case, meta, plan_llm_calls=2, plan_tokens=950)
+    assert pm.plan_present is True
+    assert pm.valid_first_attempt is False
+    assert pm.valid_after_repair is True
+    assert pm.expected_files_hits == 1
+    assert pm.expected_files_total == 2
+    assert pm.files_to_change_recall == pytest.approx(0.5)
+    assert pm.allowed_test_commands == 1
+    assert pm.total_test_commands == 2
+    assert pm.allowed_commands_share == pytest.approx(0.5)
+    assert pm.steps_count == 3
+    assert pm.files_to_change_count == 2
+    assert pm.plan_llm_calls == 2
+    assert pm.plan_tokens == 950
+
+
+@pytest.mark.asyncio
+async def test_execute_evaluation_stage_plan_caches_and_reports_separate_denominators(
+    tmp_path: Path,
+) -> None:
+    dataset = _make_dataset()
+    calls: list[str] = []
+
+    async def _executor(case: EvalCase, sha: str, model: str) -> PipelineCaseOutcome:
+        calls.append(case.id)
+        report = _make_report(
+            outcome=case.expected_outcome,
+            relevant_paths=case.expected_files or [],
+            verified_flags=[True] if case.expected_files else [],
+            model=model,
+            commit_sha=sha,
+        )
+        if case.id == "c1-bug":
+            plan_meta = _make_plan_meta(
+                files=["src/app/slicing.py", "tests/test_slicing.py"],
+                commands=["pytest tests/test_slicing.py"],
+                valid=True,
+                repair_attempts=0,
+            )
+            return PipelineCaseOutcome(
+                status="completed",
+                commit_sha=sha,
+                report=report,
+                plan_metadata=plan_meta,
+                plan_llm_calls=1,
+                plan_tokens=400,
+                llm_calls=3,
+                tokens=1600,
+                latency_ms=100.0,
+            )
+        if case.id == "c3-oob":
+            plan_meta = _make_plan_meta(
+                files=["src/app/other.py"],
+                commands=["pytest", "curl https://evil.example"],
+                valid=True,
+                repair_attempts=1,
+            )
+            return PipelineCaseOutcome(
+                status="completed",
+                commit_sha=sha,
+                report=report,
+                plan_metadata=plan_meta,
+                plan_llm_calls=2,
+                plan_tokens=800,
+                llm_calls=4,
+                tokens=2000,
+                latency_ms=120.0,
+            )
+        # c2-vague has expected_outcome="needs_clarification" -> no plan metrics
+        return PipelineCaseOutcome(
+            status="completed",
+            commit_sha=sha,
+            report=report,
+            llm_calls=1,
+            tokens=300,
+            latency_ms=50.0,
+        )
+
+    summary = await execute_evaluation(
+        dataset=dataset,
+        model="openai/gpt-oss-120b",
+        prompt_version="investigation-v1+planning-v1",
+        commit_sha="sha-plan-1",
+        output_dir=tmp_path,
+        case_executor=_executor,
+        stage="plan",
+    )
+    assert summary.ran_cases == 3
+    assert calls == ["c1-bug", "c2-vague", "c3-oob"]
+
+    # Second run with same (case_id, commit_sha, prompt_version, model) hits cache (0 calls)
+    summary_cached = await execute_evaluation(
+        dataset=dataset,
+        model="openai/gpt-oss-120b",
+        prompt_version="investigation-v1+planning-v1",
+        commit_sha="sha-plan-1",
+        output_dir=tmp_path,
+        case_executor=_executor,
+        stage="plan",
+    )
+    assert summary_cached.ran_cases == 0
+    assert summary_cached.skipped_cached == 3
+
+    store = load_eval_store(tmp_path / "results.json", dataset_name=dataset.dataset)
+    agg = aggregate_model_metrics(
+        dataset,
+        list(store.results.values()),
+        model="openai/gpt-oss-120b",
+    )
+    assert agg.plan_applicable_cases == 2
+    assert agg.plan_valid_first_attempt_count == 1
+    assert agg.plan_valid_after_repair_count == 2
+    assert agg.plan_expected_files_hits_total == 2
+    assert agg.plan_expected_files_total == 3
+    assert agg.plan_allowed_commands_total == 2
+    assert agg.plan_total_commands_total == 3
+    assert agg.plan_total_llm_calls == 3
+    assert agg.plan_total_tokens == 1200
+
+    md = render_markdown_summary(dataset, store)
+    assert f"## Plan Evaluation (`--stage plan`) — `{dataset.dataset}`" in md
+    assert "50.0% (1/2)" in md
+    assert "100.0% (2/2)" in md
+    assert "66.7% (2/3)" in md

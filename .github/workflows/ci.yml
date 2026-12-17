@@ -149,7 +149,10 @@ jobs:
       LLM_FALLBACK_TPD: "200000"
       LLM_FALLBACK_MAX_COMPLETION_TOKENS: "2000"
       LLM_MAX_REQUEST_TOKENS: "6000"
-      TASK_TOKEN_BUDGET: "30000"
+      TASK_TOKEN_BUDGET: "45000"
+      PLAN_MAX_STEPS: "12"
+      PLAN_MAX_FILES: "10"
+      APPROVAL_TIMEOUT_MINUTES: "1440"
       LLM_REQUEST_TIMEOUT_SECONDS: "60"
 
     steps:
@@ -219,6 +222,9 @@ jobs:
 
       - name: TypeScript typecheck
         run: npm run typecheck
+
+      - name: Run unit tests
+        run: npm test
 
       - name: Next.js production build
         env:

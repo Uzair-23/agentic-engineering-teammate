@@ -4,19 +4,20 @@ An AI software-engineering teammate that takes a well-scoped GitHub issue, inves
 
 ## Current Status
 
-**Phase 2: GitHub integration and repository ingestion** (read-only `packages/github-client`, GitHub App connect/sync & webhook verification, repository issue browsing & task ingestion in `services/api`, isolated checkout prototype in `services/sandbox-worker`, and `/repositories` + `/repositories/[id]` UI in `apps/web`).
+**Phase 4: Planning agent and human approval** (evidence-backed investigation + strict Pydantic implementation plan generation/validation in `services/agent-worker`, pure command allowlist in `policies/command_policy.py`, durable `Approval` records and atomic decision APIs in `services/api`, LangGraph pause/resume and `celery-beat` `sweep_approvals`, `require_approved_plan` coding guard, `/tasks/[id]` plan approval UI in `apps/web`, and `--stage plan` evaluation in `evaluation/investigation/run_eval.py`).
 
 ## Repository Layout
 
-- `apps/web/` — Next.js (TypeScript strict, App Router, Tailwind CSS) dashboard (`/`, `/repositories`, `/repositories/[id]`, `/tasks`)
+- `apps/web/` — Next.js (TypeScript strict, App Router, Tailwind CSS) dashboard (`/`, `/repositories`, `/repositories/[id]`, `/tasks`, `/tasks/[id]` investigation & plan approval UI)
+- `packages/shared-schemas/` — Shared strict Pydantic schemas (`InvestigationReport`, `ImplementationPlan`, `PlanArtifactMetadata`)
 - `packages/github-client/` — Framework-free read-only GitHub App & REST API client (`httpx`, `PyJWT[crypto]`, `pydantic`)
-- `services/api/` — FastAPI application, SQLAlchemy 2.0 async models, Alembic migrations, `/health`, `/ready`, and `/api/v1` endpoints (see [services/api/README.md](services/api/README.md))
-- `services/agent-worker/` — Validated `LLM_*` settings and shared `LLMRouter` (`llm/router.py`) with Groq `chat.completions` primary adapter and disabled-by-default secondary Groq fallback adapter
+- `services/api/` — FastAPI application, SQLAlchemy 2.0 async models, Alembic migrations, `/health`, `/ready`, and `/api/v1` endpoints including `/tasks/{id}/plan` and `/tasks/{id}/plan/decision` (see [services/api/README.md](services/api/README.md))
+- `services/agent-worker/` — LangGraph investigation/planning workflow with durable PostgreSQL checkpoints, `LLMRouter` (`llm/router.py`), `policies/command_policy.py`, `policies/plan_guard.py`, and Celery worker + `celery-beat` `sweep_approvals`
 - `services/sandbox-worker/` — Isolated shallow-checkout prototype (`checkout/` module and `python -m checkout` CLI under Compose `tools` profile)
-- `infra/docker/` — Non-root Dockerfiles for `api`, `web`, and `sandbox-worker`
-- `.github/workflows/ci.yml` — Offline CI checks for `api`, `agent-worker`, `github-client`, `sandbox-worker`, and `web`
-- `docker-compose.yml` — Local `postgres` (16), `redis` (7), `api`, `web`, and `sandbox-worker` (`tools` profile)
-- `Makefile` — Convenience targets for stack lifecycle, migrations, seeding, `smee`, linting, typechecking, and tests
+- `infra/docker/` — Non-root Dockerfiles for `api`, `web`, `agent-worker`, and `sandbox-worker`
+- `.github/workflows/ci.yml` — Offline CI checks for `api`, `agent-worker` (+ `evaluation`), `github-client`, `sandbox-worker`, `shared-schemas`, and `web`
+- `docker-compose.yml` — Local `postgres` (16), `redis` (7), `api`, `web`, `agent-worker`, `celery-beat`, and `sandbox-worker` (`tools` profile)
+- `Makefile` — Convenience targets for stack lifecycle, migrations, seeding, `smee`, linting, typechecking, tests, and evaluation
 
 ## Prerequisites
 
@@ -141,14 +142,23 @@ Or per service:
   uv run mypy .
   uv run pytest -v
   ```
+- **Shared Schemas (`packages/shared-schemas`):**
+  ```bash
+  cd packages/shared-schemas
+  uv run ruff check .
+  uv run ruff format --check .
+  uv run mypy .
+  uv run pytest -v
+  ```
 - **Frontend (`apps/web`):**
   ```bash
   cd apps/web
   npm run lint
   npm run typecheck
+  npm test
   npm run build
   ```
-- **Investigation Evaluation (Phase 3, offline tests vs live harness):**
+- **Investigation & Plan Evaluation (Phase 3/4, offline tests vs live harness):**
   - Offline unit tests (mocked LLMs, run in CI):
     ```bash
     cd services/agent-worker
@@ -161,6 +171,8 @@ Or per service:
     ```bash
     make eval EVAL_ARGS="--dry-run"
     make eval EVAL_ARGS="--limit 2 --cases c1-precise,c6-vague"
+    make eval-plan EVAL_ARGS="--dry-run"
+    make eval-plan EVAL_ARGS="--limit 2 --cases c1-precise"
     # Switch primary model to record side-by-side comparison in eval-results/summary.md
     LLM_PRIMARY_MODEL=qwen/qwen3.8-27b make eval
     ```

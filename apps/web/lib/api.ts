@@ -94,6 +94,109 @@ export interface InvestigationReport {
   metadata: InvestigationRunMetadata;
 }
 
+export type PlanStepType = "inspect" | "modify" | "create" | "test";
+export type PlanFileChangeType = "modify" | "create";
+export type PlanTestAction = "add" | "update";
+export type ApiPlanDecision = "approve" | "reject" | "revise";
+export type StoredPlanDecision = "approved" | "rejected" | "revision_requested";
+
+export interface PlanStep {
+  id: string;
+  type: PlanStepType;
+  description: string;
+  files: string[];
+}
+
+export interface PlanFileChange {
+  path: string;
+  change: PlanFileChangeType;
+  reason: string;
+}
+
+export interface PlanTest {
+  path: string;
+  action: PlanTestAction;
+  description: string;
+}
+
+export interface PlanRisk {
+  description: string;
+  mitigation: string;
+}
+
+export interface ImplementationPlan {
+  objective: string;
+  summary: string;
+  steps: PlanStep[];
+  files_to_change: PlanFileChange[];
+  tests: PlanTest[];
+  test_commands: string[];
+  risks: PlanRisk[];
+  assumptions: string[];
+}
+
+export interface PlanValidationResult {
+  valid: boolean;
+  blocking_errors: string[];
+  warnings: string[];
+  repair_attempts: number;
+}
+
+export interface PlanApprovalSummary {
+  approval_id: string | null;
+  status: string | null;
+  decision: StoredPlanDecision | null;
+  comment: string | null;
+  decided_by: string | null;
+  decided_at: string | null;
+  expires_at: string | null;
+  applied_at: string | null;
+}
+
+export interface PlanVersionRead {
+  artifact_id: string;
+  run_id: string;
+  version: number;
+  content_hash: string;
+  created_at: string;
+  commit_sha: string | null;
+  revision_round: number;
+  plan: ImplementationPlan;
+  validation: PlanValidationResult;
+  warnings: string[];
+  expires_at: string | null;
+  approval: PlanApprovalSummary | null;
+}
+
+export interface TaskPlanRead {
+  task_id: string;
+  latest: PlanVersionRead;
+  history: PlanVersionRead[];
+}
+
+export interface PlanDecisionRequest {
+  decision: ApiPlanDecision;
+  plan_version: number;
+  plan_hash: string;
+  comment?: string | null;
+}
+
+export interface PlanDecisionResponse {
+  approval_id: string;
+  task_id: string;
+  run_id: string;
+  plan_artifact_id: string | null;
+  plan_version: number;
+  plan_hash: string;
+  status: string;
+  decision: StoredPlanDecision;
+  comment: string | null;
+  decided_by: string | null;
+  decided_at: string | null;
+  expires_at: string | null;
+  applied_at: string | null;
+}
+
 export interface Repository {
   id: string;
   installation_id: string;
@@ -198,13 +301,20 @@ export class ApiError extends Error {
   readonly status: number;
   readonly detail: string;
   readonly code: string | null;
+  readonly existingDecision: string | null;
 
-  constructor(status: number, detail: string, code: string | null = null) {
+  constructor(
+    status: number,
+    detail: string,
+    code: string | null = null,
+    existingDecision: string | null = null,
+  ) {
     super(detail);
     this.name = "ApiError";
     this.status = status;
     this.detail = detail;
     this.code = code;
+    this.existingDecision = existingDecision;
   }
 }
 
@@ -219,15 +329,17 @@ export function getApiBaseUrl(): string {
 function extractErrorInfo(
   body: unknown,
   fallback: string,
-): { code: string | null; message: string } {
+): { code: string | null; message: string; existingDecision: string | null } {
   if (typeof body === "object" && body !== null && "detail" in body) {
     const detail = (body as { detail?: unknown }).detail;
     if (typeof detail === "string" && detail.trim().length > 0) {
-      return { code: null, message: detail };
+      return { code: null, message: detail, existingDecision: null };
     }
     if (typeof detail === "object" && detail !== null) {
       const maybeCode = (detail as { code?: unknown }).code;
       const maybeMessage = (detail as { message?: unknown }).message;
+      const maybeExisting = (detail as { existing_decision?: unknown })
+        .existing_decision;
       const code =
         typeof maybeCode === "string" && maybeCode.trim().length > 0
           ? maybeCode
@@ -236,10 +348,14 @@ function extractErrorInfo(
         typeof maybeMessage === "string" && maybeMessage.trim().length > 0
           ? maybeMessage
           : fallback;
-      return { code, message };
+      const existingDecision =
+        typeof maybeExisting === "string" && maybeExisting.trim().length > 0
+          ? maybeExisting
+          : null;
+      return { code, message, existingDecision };
     }
   }
-  return { code: null, message: fallback };
+  return { code: null, message: fallback, existingDecision: null };
 }
 
 async function parseJsonSafe(response: Response): Promise<unknown> {
@@ -282,7 +398,12 @@ async function requestJson<T>(path: string, options: RequestOptions = {}): Promi
       body,
       `Request failed with HTTP ${response.status}`,
     );
-    throw new ApiError(response.status, errorInfo.message, errorInfo.code);
+    throw new ApiError(
+      response.status,
+      errorInfo.message,
+      errorInfo.code,
+      errorInfo.existingDecision,
+    );
   }
   if (body === null) {
     throw new ApiError(response.status, "API returned an empty response body.");
@@ -430,5 +551,24 @@ export function cancelTask(taskId: string): Promise<Task> {
 export function getTaskInvestigation(taskId: string): Promise<InvestigationReport> {
   return requestJson<InvestigationReport>(
     `/api/v1/tasks/${encodeURIComponent(taskId)}/investigation`,
+  );
+}
+
+export function getTaskPlan(taskId: string): Promise<TaskPlanRead> {
+  return requestJson<TaskPlanRead>(
+    `/api/v1/tasks/${encodeURIComponent(taskId)}/plan`,
+  );
+}
+
+export function decideTaskPlan(
+  taskId: string,
+  payload: PlanDecisionRequest,
+): Promise<PlanDecisionResponse> {
+  return requestJson<PlanDecisionResponse>(
+    `/api/v1/tasks/${encodeURIComponent(taskId)}/plan/decision`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
   );
 }

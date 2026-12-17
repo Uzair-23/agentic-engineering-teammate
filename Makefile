@@ -1,8 +1,8 @@
 .PHONY: up down logs migrate seed smee eval \
-	lint lint-api lint-worker lint-eval lint-github-client lint-sandbox-worker lint-web \
-	format-api format-worker format-eval format-github-client format-sandbox-worker \
-	typecheck typecheck-api typecheck-worker typecheck-eval typecheck-github-client typecheck-sandbox-worker typecheck-web \
-	test test-api test-worker test-eval test-github-client test-sandbox-worker build-web check
+	lint lint-api lint-worker lint-eval lint-github-client lint-sandbox-worker lint-shared-schemas lint-web \
+	format-api format-worker format-eval format-github-client format-sandbox-worker format-shared-schemas \
+	typecheck typecheck-api typecheck-worker typecheck-eval typecheck-github-client typecheck-sandbox-worker typecheck-shared-schemas typecheck-web \
+	test test-api test-worker test-eval test-github-client test-sandbox-worker test-shared-schemas test-web build-web check
 
 up:
 	docker compose up -d --build
@@ -53,10 +53,16 @@ lint-sandbox-worker:
 format-sandbox-worker:
 	cd services/sandbox-worker && uv run ruff format --check .
 
+lint-shared-schemas:
+	cd packages/shared-schemas && uv run ruff check .
+
+format-shared-schemas:
+	cd packages/shared-schemas && uv run ruff format --check .
+
 lint-web:
 	cd apps/web && npm run lint
 
-lint: lint-api format-api lint-worker format-worker lint-eval format-eval lint-github-client format-github-client lint-sandbox-worker format-sandbox-worker lint-web
+lint: lint-api format-api lint-worker format-worker lint-eval format-eval lint-github-client format-github-client lint-sandbox-worker format-sandbox-worker lint-shared-schemas format-shared-schemas lint-web
 
 typecheck-api:
 	cd services/api && uv run mypy .
@@ -73,10 +79,13 @@ typecheck-github-client:
 typecheck-sandbox-worker:
 	cd services/sandbox-worker && uv run mypy .
 
+typecheck-shared-schemas:
+	cd packages/shared-schemas && uv run mypy .
+
 typecheck-web:
 	cd apps/web && npm run typecheck
 
-typecheck: typecheck-api typecheck-worker typecheck-eval typecheck-github-client typecheck-sandbox-worker typecheck-web
+typecheck: typecheck-api typecheck-worker typecheck-eval typecheck-github-client typecheck-sandbox-worker typecheck-shared-schemas typecheck-web
 
 test-api:
 	cd services/api && uv run pytest -v
@@ -93,10 +102,19 @@ test-github-client:
 test-sandbox-worker:
 	cd services/sandbox-worker && uv run pytest -v
 
-test: test-api test-worker test-eval test-github-client test-sandbox-worker
+test-shared-schemas:
+	cd packages/shared-schemas && uv run pytest -v
+
+test-web:
+	cd apps/web && npm test
+
+test: test-api test-worker test-eval test-github-client test-sandbox-worker test-shared-schemas test-web
 
 eval:
 	cd services/agent-worker && uv run python ../../evaluation/investigation/run_eval.py $(EVAL_ARGS)
+
+eval-plan:
+	cd services/agent-worker && uv run python ../../evaluation/investigation/run_eval.py --stage plan $(EVAL_ARGS)
 
 build-web:
 	cd apps/web && npm run build
