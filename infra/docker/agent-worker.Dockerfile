@@ -11,6 +11,8 @@ RUN pip install --no-cache-dir "uv==0.12.1"
 
 COPY packages/github-client/pyproject.toml /app/packages/github-client/pyproject.toml
 COPY packages/github-client/src /app/packages/github-client/src
+COPY packages/repo-tools/pyproject.toml /app/packages/repo-tools/pyproject.toml
+COPY packages/repo-tools/src /app/packages/repo-tools/src
 COPY packages/shared-schemas/pyproject.toml /app/packages/shared-schemas/pyproject.toml
 COPY packages/shared-schemas/src /app/packages/shared-schemas/src
 COPY services/api/pyproject.toml /app/services/api/pyproject.toml
@@ -36,6 +38,8 @@ WORKDIR /app/services/agent-worker
 COPY --from=builder /app/.venv /app/.venv
 COPY packages/github-client/pyproject.toml /app/packages/github-client/pyproject.toml
 COPY packages/github-client/src /app/packages/github-client/src
+COPY packages/repo-tools/pyproject.toml /app/packages/repo-tools/pyproject.toml
+COPY packages/repo-tools/src /app/packages/repo-tools/src
 COPY packages/shared-schemas/pyproject.toml /app/packages/shared-schemas/pyproject.toml
 COPY packages/shared-schemas/src /app/packages/shared-schemas/src
 COPY services/api/pyproject.toml /app/services/api/pyproject.toml

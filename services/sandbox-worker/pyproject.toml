@@ -5,16 +5,23 @@ build-backend = "hatchling.build"
 [project]
 name = "sandbox-worker"
 version = "0.1.0"
-description = "Isolated repository checkout and sandbox worker for the Agentic Software Engineering Teammate"
+description = "Isolated repository checkout, sandbox manager, and execution runner"
 requires-python = ">=3.12,<3.13"
 dependencies = [
+    "docker>=7.1.0,<8.0.0",
+    "fastapi>=0.115.0,<1.0.0",
     "github-client",
     "pydantic>=2.10.0,<3.0.0",
     "pydantic-settings>=2.6.0,<3.0.0",
+    "repo-tools",
+    "shared-schemas",
+    "structlog>=24.4.0,<26.0.0",
+    "uvicorn[standard]>=0.32.0,<1.0.0",
 ]
 
 [dependency-groups]
 dev = [
+    "httpx>=0.28.0,<1.0.0",
     "mypy>=1.13.0,<2.0.0",
     "pytest>=8.3.0,<9.0.0",
     "pytest-asyncio>=0.24.0,<1.0.0",
@@ -22,10 +29,12 @@ dev = [
 ]
 
 [tool.hatch.build.targets.wheel]
-packages = ["checkout"]
+packages = ["checkout", "runner"]
 
 [tool.uv.sources]
 github-client = { path = "../../packages/github-client", editable = true }
+repo-tools = { path = "../../packages/repo-tools", editable = true }
+shared-schemas = { path = "../../packages/shared-schemas", editable = true }
 
 [tool.ruff]
 target-version = "py312"
@@ -39,7 +48,11 @@ python_version = "3.12"
 strict = true
 plugins = ["pydantic.mypy"]
 mypy_path = "."
-files = ["checkout", "tests"]
+files = ["checkout", "runner", "tests"]
+
+[[tool.mypy.overrides]]
+module = ["docker", "docker.*"]
+ignore_missing_imports = true
 
 [tool.pydantic-mypy]
 init_forbid_extra = true
@@ -50,3 +63,6 @@ warn_required_dynamic_aliases = true
 testpaths = ["tests"]
 pythonpath = ["."]
 asyncio_mode = "auto"
+markers = [
+    "docker: integration tests requiring a live Docker daemon",
+]

@@ -523,3 +523,41 @@ async def test_rejects_path_traversal_segments_and_exhausted_comment_ratelimit(
         with pytest.raises(RateLimited) as exc_info:
             await client.list_issue_comments(77, "acme", "alpha", 10, max_comments=10)
         assert exc_info.value.reset_at == datetime.fromtimestamp(1_760_003_600, tz=UTC)
+
+
+async def test_scoped_installation_token_requests_single_repo_contents_read(
+    rsa_keys: tuple[Path, str, str],
+) -> None:
+    key_path, _, _ = rsa_keys
+    clock = FakeClock()
+    recorded_bodies: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/app/installations/77/access_tokens"
+        assert request.method == "POST"
+        body = json.loads(request.content.decode("utf-8"))
+        recorded_bodies.append(body)
+        expires_at = datetime.fromtimestamp(clock.now, tz=UTC) + timedelta(minutes=60)
+        return httpx.Response(
+            201,
+            json={
+                "token": "ghs_scoped_read_only_token",
+                "expires_at": expires_at.isoformat(),
+                "permissions": {"contents": "read"},
+            },
+        )
+
+    config = GitHubClientConfig(app_id=42, private_key_path=key_path)
+    async with GitHubClient(config, transport=httpx.MockTransport(handler), clock=clock) as client:
+        token = await client.get_scoped_installation_token(77, repository="widget")
+        assert token == "ghs_scoped_read_only_token"
+        assert recorded_bodies == [
+            {"repositories": ["widget"], "permissions": {"contents": "read"}}
+        ]
+        # Must not populate the unscoped installation token cache
+        assert 77 not in client._token_cache
+
+        with pytest.raises(ValueError):
+            await client.get_scoped_installation_token(77, repository="../widget")
+        with pytest.raises(ValueError):
+            await client.get_scoped_installation_token(77, repository="widget", permissions={})

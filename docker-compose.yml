@@ -109,6 +109,58 @@ services:
       retries: 5
       start_period: 10s
 
+  sandbox-manager:
+    build:
+      context: .
+      dockerfile: infra/docker/sandbox-manager.Dockerfile
+    restart: unless-stopped
+    privileged: false
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - sandbox_internal
+    secrets:
+      - source: github_app_private_key
+        target: github-app.pem
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      SANDBOX_API_TOKEN: ${SANDBOX_API_TOKEN:-}
+      SANDBOX_PYTHON_IMAGE: ${SANDBOX_PYTHON_IMAGE:-agentic-sandbox-python:local}
+      SANDBOX_CHECKOUT_IMAGE: ${SANDBOX_CHECKOUT_IMAGE:-agentic-sandbox-checkout:local}
+      SANDBOX_CPUS: ${SANDBOX_CPUS:-1.0}
+      SANDBOX_MEMORY_MB: ${SANDBOX_MEMORY_MB:-1024}
+      SANDBOX_PIDS_LIMIT: ${SANDBOX_PIDS_LIMIT:-128}
+      SANDBOX_COMMAND_TIMEOUT_SECONDS: ${SANDBOX_COMMAND_TIMEOUT_SECONDS:-120}
+      SANDBOX_MAX_LIFETIME_MINUTES: ${SANDBOX_MAX_LIFETIME_MINUTES:-20}
+      SANDBOX_MAX_WORKSPACE_MB: ${SANDBOX_MAX_WORKSPACE_MB:-500}
+      SANDBOX_MAX_CONCURRENT: ${SANDBOX_MAX_CONCURRENT:-2}
+      SANDBOX_OUTPUT_MAX_KB: ${SANDBOX_OUTPUT_MAX_KB:-64}
+      SANDBOX_FSIZE_LIMIT_MB: ${SANDBOX_FSIZE_LIMIT_MB:-32}
+      SANDBOX_NOFILE_LIMIT: ${SANDBOX_NOFILE_LIMIT:-256}
+      SANDBOX_TMPFS_MB: ${SANDBOX_TMPFS_MB:-64}
+      SANDBOX_REAPER_INTERVAL_SECONDS: ${SANDBOX_REAPER_INTERVAL_SECONDS:-30}
+      GITHUB_APP_ID: ${GITHUB_APP_ID:-}
+      GITHUB_APP_PRIVATE_KEY_PATH: /run/secrets/github-app.pem
+      GITHUB_API_BASE_URL: ${GITHUB_API_BASE_URL:-https://api.github.com}
+      REPO_MAX_SIZE_MB: ${REPO_MAX_SIZE_MB:-50}
+      REPO_MAX_FILE_COUNT: ${REPO_MAX_FILE_COUNT:-1000}
+      CHECKOUT_TIMEOUT_SECONDS: ${CHECKOUT_TIMEOUT_SECONDS:-120}
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/health', timeout=2)",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
   sandbox-worker:
     profiles: ["tools"]
     build:
@@ -149,6 +201,9 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    networks:
+      - default
+      - sandbox_internal
     secrets:
       - source: github_app_private_key
         target: github-app.pem
@@ -190,6 +245,8 @@ services:
       REPO_MAX_SIZE_MB: ${REPO_MAX_SIZE_MB:-50}
       REPO_MAX_FILE_COUNT: ${REPO_MAX_FILE_COUNT:-1000}
       CHECKOUT_TIMEOUT_SECONDS: ${CHECKOUT_TIMEOUT_SECONDS:-120}
+      SANDBOX_MANAGER_URL: ${SANDBOX_MANAGER_URL:-http://sandbox-manager:8090}
+      SANDBOX_API_TOKEN: ${SANDBOX_API_TOKEN:-}
     depends_on:
       postgres:
         condition: service_healthy
@@ -243,6 +300,10 @@ volumes:
   postgres_data:
   sandbox_workspace:
   worker_workspace:
+
+networks:
+  sandbox_internal:
+    driver: bridge
 
 secrets:
   github_app_private_key:

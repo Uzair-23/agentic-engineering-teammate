@@ -210,6 +210,52 @@ class GitHubClient:
         """Return a short-lived in-memory cached GitHub installation access token."""
         return await self._get_installation_token(installation_id)
 
+    async def get_scoped_installation_token(
+        self,
+        installation_id: int,
+        *,
+        repository: str,
+        permissions: dict[str, str] | None = None,
+    ) -> str:
+        """Mint a fresh short-lived installation token scoped to a single repository.
+
+        Defaults to strictly read-only ``{"contents": "read"}`` and never shares the
+        unscoped installation token cache.
+        """
+        _validate_positive_int(installation_id, "installation_id")
+        safe_repo = _validate_repo_segment(repository, "repository")
+        resolved_permissions = (
+            dict(permissions) if permissions is not None else {"contents": "read"}
+        )
+        if not resolved_permissions or any(
+            not isinstance(k, str) or not k or not isinstance(v, str) or not v
+            for k, v in resolved_permissions.items()
+        ):
+            raise ValueError("permissions must be a non-empty mapping of permission scopes")
+
+        response = await self._request_with_app_jwt(
+            "POST",
+            f"/app/installations/{installation_id}/access_tokens",
+            json_body={
+                "repositories": [safe_repo],
+                "permissions": resolved_permissions,
+            },
+        )
+        payload = self._decode_json_object(response)
+        token = payload.get("token")
+        expires_raw = payload.get("expires_at")
+        if not isinstance(token, str) or not token:
+            raise Upstream("GitHub installation token response missing token")
+        if not isinstance(expires_raw, str):
+            raise Upstream("GitHub installation token response missing expires_at")
+        try:
+            expires_at = datetime.fromisoformat(expires_raw.replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise Upstream("GitHub installation token response had invalid expires_at") from exc
+        if expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=UTC)
+        return token
+
     async def _get_installation_token(self, installation_id: int) -> str:
         _validate_positive_int(installation_id, "installation_id")
         now_dt = datetime.fromtimestamp(self._clock(), tz=UTC)
@@ -255,6 +301,7 @@ class GitHubClient:
         path: str,
         *,
         params: dict[str, Any] | None = None,
+        json_body: dict[str, Any] | None = None,
     ) -> httpx.Response:
         app_jwt = self._build_app_jwt()
         return await self._send_with_retry(
@@ -262,6 +309,7 @@ class GitHubClient:
             path,
             bearer_token=app_jwt,
             params=params,
+            json_body=json_body,
         )
 
     async def _request_with_installation_token(
@@ -288,6 +336,7 @@ class GitHubClient:
         *,
         bearer_token: str,
         params: dict[str, Any] | None = None,
+        json_body: dict[str, Any] | None = None,
         installation_id: int | None = None,
     ) -> httpx.Response:
         max_attempts = 1 + self.config.max_retries
@@ -299,6 +348,7 @@ class GitHubClient:
                     method,
                     path,
                     params=params,
+                    json=json_body,
                     headers=headers,
                 )
             except httpx.TimeoutException as exc:
