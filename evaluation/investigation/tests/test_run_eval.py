@@ -27,7 +27,11 @@ from app.models import (  # noqa: E402
 )
 from checkout.service import CheckoutReport  # noqa: E402
 from shared_schemas import (  # noqa: E402
+    CodeDiffArtifactMetadata,
+    CodeDiffFileStat,
+    CodeEditsArtifactMetadata,
     CodeEvidence,
+    FileEdit,
     ImplementationPlan,
     InvestigationFact,
     InvestigationHypothesis,
@@ -40,6 +44,9 @@ from shared_schemas import (  # noqa: E402
     PlanTest,
     PlanValidationResult,
     RelevantFile,
+    StaticCheckEntry,
+    StaticCheckReport,
+    TextReplacement,
     compute_plan_hash,
 )
 
@@ -49,12 +56,15 @@ from evaluation.investigation.run_eval import (  # noqa: E402
     EvalConfigurationError,
     EvalDataset,
     PipelineCaseOutcome,
+    _run_cli_live,
     aggregate_model_metrics,
+    approve_eval_plan_programmatically,
     build_arg_parser,
     execute_evaluation,
     load_eval_store,
     parse_repo_full_name,
     render_markdown_summary,
+    score_case_code,
     score_case_plan,
     score_case_report,
     select_cases,
@@ -787,3 +797,254 @@ async def test_execute_evaluation_stage_plan_caches_and_reports_separate_denomin
     assert "50.0% (1/2)" in md
     assert "100.0% (2/2)" in md
     assert "66.7% (2/3)" in md
+
+
+def _make_code_edits(retry_count: int) -> CodeEditsArtifactMetadata:
+    return CodeEditsArtifactMetadata(
+        edits=[
+            FileEdit(
+                path="src/app/slicing.py",
+                operation="modify",
+                replacements=[TextReplacement(old_text="return text[0]", new_text="return ''")],
+            )
+        ],
+        summary="Fix slicing",
+        modified_files=["src/app/slicing.py"],
+        created_files=[],
+        bytes_written=10,
+        retry_count=retry_count,
+        content_hash="e" * 64,
+    )
+
+
+def _make_code_diff(
+    paths: list[str], insertions: int = 4, deletions: int = 1
+) -> CodeDiffArtifactMetadata:
+    return CodeDiffArtifactMetadata(
+        base_sha="a" * 40,
+        branch_name="agent/eval-1",
+        files_changed=len(paths),
+        insertions=insertions,
+        deletions=deletions,
+        files=[
+            CodeDiffFileStat(path=p, insertions=insertions, deletions=deletions, status="modified")
+            for p in paths
+        ],
+        diff_text="diff --git a/src/app/slicing.py b/src/app/slicing.py\n",
+        truncated=False,
+        content_hash="d" * 64,
+    )
+
+
+def _make_static_checks(*, passed: bool) -> StaticCheckReport:
+    return StaticCheckReport(
+        passed=passed,
+        checks=[
+            StaticCheckEntry(
+                command="ruff check src/app/slicing.py",
+                exit_code=0 if passed else 1,
+                stdout="ok" if passed else "error",
+                stderr="",
+                duration_ms=10.0,
+            )
+        ],
+        changed_python_files=["src/app/slicing.py"],
+        content_hash="f" * 64,
+    )
+
+
+def test_score_case_code_tracks_retries_scope_and_diff_recall() -> None:
+    case = EvalCase(
+        id="c1-bug",
+        issue_number=1,
+        expected_outcome="investigated",
+        expected_files=["src/app/slicing.py", "tests/test_slicing.py"],
+    )
+    first_try = score_case_code(
+        case,
+        plan_approved=True,
+        code_edits=_make_code_edits(retry_count=0),
+        code_diff=_make_code_diff(["src/app/slicing.py"]),
+        static_checks=_make_static_checks(passed=True),
+        coding_llm_calls=1,
+        coding_tokens=500,
+        sandbox_duration_ms=1200,
+    )
+    assert first_try.edits_applied_first_try is True
+    assert first_try.edits_applied_after_retry is False
+    assert first_try.expected_files_hits == 1
+    assert first_try.expected_files_total == 2
+    assert first_try.diff_expected_file_recall == 0.5
+    assert first_try.static_checks_passed is True
+
+    retried = score_case_code(
+        case,
+        plan_approved=True,
+        code_edits=_make_code_edits(retry_count=1),
+        code_diff=_make_code_diff(["src/app/slicing.py", "tests/test_slicing.py"]),
+        static_checks=_make_static_checks(passed=False),
+        coding_llm_calls=2,
+        coding_tokens=900,
+        sandbox_duration_ms=2100,
+    )
+    assert retried.edits_applied_first_try is False
+    assert retried.edits_applied_after_retry is True
+    assert retried.expected_files_hits == 2
+    assert retried.diff_expected_file_recall == 1.0
+    assert retried.static_checks_passed is False
+
+    scoped_out = score_case_code(
+        case,
+        plan_approved=True,
+        coding_failure_reason="SCOPE_VIOLATION",
+        coding_llm_calls=1,
+        coding_tokens=400,
+        sandbox_duration_ms=700,
+    )
+    assert scoped_out.scope_violation is True
+    assert scoped_out.edits_applied is False
+
+
+@pytest.mark.asyncio
+async def test_eval_stage_code_requires_explicit_approval_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dataset_path = tmp_path / "cases.json"
+    dataset_path.write_text(
+        json.dumps(
+            {
+                "dataset": "sample-eval-v1",
+                "cases": [
+                    {
+                        "id": "c1-bug",
+                        "issue_number": 1,
+                        "expected_outcome": "investigated",
+                        "expected_files": ["src/app/slicing.py"],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("EVAL_REPO_FULL_NAME", "acme/sample")
+    args = build_arg_parser().parse_args(
+        ["--stage", "code", "--dataset", str(dataset_path), "--output-dir", str(tmp_path)]
+    )
+    assert args.allow_eval_plan_approval is False
+    with pytest.raises(EvalConfigurationError, match="--allow-eval-plan-approval"):
+        await _run_cli_live(args)
+
+    with pytest.raises(EvalConfigurationError, match="--allow-eval-plan-approval"):
+        await approve_eval_plan_programmatically(
+            session_factory=None,  # type: ignore[arg-type]
+            run_id=uuid.uuid4(),
+            reviewer_id=uuid.uuid4(),
+            allow_eval_plan_approval=False,
+        )
+
+
+@pytest.mark.asyncio
+async def test_execute_evaluation_stage_code_caches_and_scores_with_denominators(
+    tmp_path: Path,
+) -> None:
+    dataset = _make_dataset()
+    calls: list[str] = []
+
+    async def _executor(case: EvalCase, sha: str, model: str) -> PipelineCaseOutcome:
+        calls.append(case.id)
+        report = _make_report(
+            outcome=case.expected_outcome,
+            relevant_paths=case.expected_files or [],
+            verified_flags=[True] if case.expected_files else [],
+            model=model,
+            commit_sha=sha,
+        )
+        if case.id == "c1-bug":
+            return PipelineCaseOutcome(
+                status="completed",
+                commit_sha=sha,
+                report=report,
+                plan_metadata=_make_plan_meta(
+                    files=["src/app/slicing.py", "tests/test_slicing.py"],
+                    commands=["pytest tests/test_slicing.py"],
+                ),
+                plan_approved=True,
+                code_edits_metadata=_make_code_edits(retry_count=0),
+                code_diff_metadata=_make_code_diff(
+                    ["src/app/slicing.py", "tests/test_slicing.py"], insertions=5, deletions=2
+                ),
+                static_check_report=_make_static_checks(passed=True),
+                code_llm_calls=1,
+                code_tokens=500,
+                sandbox_duration_ms=1500,
+                llm_calls=4,
+                tokens=2000,
+                latency_ms=250.0,
+            )
+        if case.id == "c3-oob":
+            return PipelineCaseOutcome(
+                status="failed",
+                commit_sha=sha,
+                report=report,
+                plan_metadata=_make_plan_meta(
+                    files=["src/app/other.py"],
+                    commands=["pytest"],
+                ),
+                plan_approved=True,
+                code_llm_calls=1,
+                code_tokens=300,
+                sandbox_duration_ms=900,
+                coding_failure_reason="SCOPE_VIOLATION",
+                failure_reason="SCOPE_VIOLATION",
+                llm_calls=4,
+                tokens=1400,
+                latency_ms=180.0,
+            )
+        return PipelineCaseOutcome(
+            status="completed",
+            commit_sha=sha,
+            report=report,
+            llm_calls=1,
+            tokens=300,
+            latency_ms=60.0,
+        )
+
+    summary = await execute_evaluation(
+        dataset=dataset,
+        model="openai/gpt-oss-120b",
+        prompt_version="investigation-v1+planning-v1+coding-v1",
+        commit_sha="sha-code-1",
+        output_dir=tmp_path,
+        case_executor=_executor,
+        stage="code",
+    )
+    assert summary.ran_cases == 3
+    assert calls == ["c1-bug", "c2-vague", "c3-oob"]
+
+    store = load_eval_store(tmp_path / "results.json", dataset_name=dataset.dataset)
+    agg = aggregate_model_metrics(
+        dataset,
+        list(store.results.values()),
+        model="openai/gpt-oss-120b",
+    )
+    assert agg.code_applicable_cases == 2
+    assert agg.code_approved_plan_cases == 2
+    assert agg.code_edits_applied_first_try_count == 1
+    assert agg.code_edits_applied_after_retry_count == 0
+    assert agg.code_scope_violation_count == 1
+    assert agg.code_expected_files_hits_total == 2
+    assert agg.code_expected_files_total == 3
+    assert agg.code_total_diff_files == 2
+    assert agg.code_total_lines_added == 5
+    assert agg.code_total_lines_removed == 2
+    assert agg.code_static_checks_executed_count == 1
+    assert agg.code_static_checks_passed_count == 1
+    assert agg.code_total_llm_calls == 2
+    assert agg.code_total_tokens == 800
+    assert agg.code_total_sandbox_duration_ms == 2400
+
+    md = render_markdown_summary(dataset, store)
+    assert f"## Code Evaluation (`--stage code`) — `{dataset.dataset}`" in md
+    assert "50.0% (1/2)" in md
+    assert "66.7% (2/3)" in md
+    assert "100.0% (1/1)" in md

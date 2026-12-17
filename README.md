@@ -4,7 +4,7 @@ An AI software-engineering teammate that takes a well-scoped GitHub issue, inves
 
 ## Current Status
 
-**Phase 4: Planning agent and human approval** (evidence-backed investigation + strict Pydantic implementation plan generation/validation in `services/agent-worker`, pure command allowlist in `policies/command_policy.py`, durable `Approval` records and atomic decision APIs in `services/api`, LangGraph pause/resume and `celery-beat` `sweep_approvals`, `require_approved_plan` coding guard, `/tasks/[id]` plan approval UI in `apps/web`, and `--stage plan` evaluation in `evaluation/investigation/run_eval.py`).
+**Phase 5: Sandbox isolation and coding workflow** (isolated `sandbox-manager` service in `services/sandbox-worker` enforcing non-root UID `10001`, `network_mode=none`, read-only rootfs, dropped capabilities, resource/workspace limits, and containment self-test; `SandboxClient` and LangGraph coding stage in `services/agent-worker` gated by `require_approved_plan` with AST-window inspection, bounded retry, secret scanning, and static checks; `/api/v1/tasks/{id}/diff`, `/executions`, and `coding_summary` in `services/api`; plain-text diff/log/static-check UI on `/tasks/[id]`; and `--stage code` in `evaluation/investigation/run_eval.py`).
 
 ## Repository Layout
 
@@ -176,6 +176,12 @@ Or per service:
     # Switch primary model to record side-by-side comparison in eval-results/summary.md
     LLM_PRIMARY_MODEL=qwen/qwen3.8-27b make eval
     ```
+
+## Sandbox Safety
+
+- Repository edits and static checks execute inside disposable Docker containers managed exclusively by `sandbox-manager` (`services/sandbox-worker`), the only service mounted with `/var/run/docker.sock`.
+- Coding containers run as non-root UID `10001` with a read-only root filesystem, dropped Linux capabilities, `no-new-privileges`, `network_mode=none`, strict memory/CPU/PID/ulimit caps, zero mounted secrets, and automatic destruction on completion, timeout, or cancellation.
+- **Connect only repositories you control** during MVP operation; containers reduce blast radius but do not replace microVM isolation against hostile kernel exploits.
 
 ## Stack Management
 

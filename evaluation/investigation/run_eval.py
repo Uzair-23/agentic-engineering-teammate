@@ -25,6 +25,7 @@ for _path in (str(_REPO_ROOT), str(_WORKER_ROOT)):
 
 from app.models import (  # noqa: E402
     AgentEvent,
+    Approval,
     Artifact,
     GitHubInstallation,
     Repository,
@@ -37,20 +38,28 @@ from app.services.issue_snapshot import build_issue_snapshot  # noqa: E402
 from checkout.askpass import build_git_env  # noqa: E402
 from github_client import GitHubClient, GitHubClientConfig  # noqa: E402
 from redis.asyncio import Redis  # noqa: E402
-from shared_schemas import InvestigationOutcome, InvestigationReport, PlanArtifactMetadata  # noqa: E402
+from shared_schemas import (  # noqa: E402
+    CodeDiffArtifactMetadata,
+    CodeEditsArtifactMetadata,
+    InvestigationOutcome,
+    InvestigationReport,
+    PlanArtifactMetadata,
+    StaticCheckReport,
+)
 from sqlalchemy import select  # noqa: E402
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine  # noqa: E402
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine  # noqa: E402
 
 from core.config import WorkerSettings, load_worker_settings  # noqa: E402
 from llm import RateLimitExceededError, RedisDailyQuotaStore, create_router  # noqa: E402
 from policies.command_policy import is_allowed_command  # noqa: E402
+from prompts.coding import PROMPT_VERSION as CODING_PROMPT_VERSION  # noqa: E402
 from prompts.investigation import PROMPT_VERSION  # noqa: E402
 from prompts.planning import PROMPT_VERSION as PLANNING_PROMPT_VERSION  # noqa: E402
-from worker.runner import run_investigation_async  # noqa: E402
+from worker.runner import run_investigation_async, run_resume_async  # noqa: E402
 
 CaseRunStatus = Literal["completed", "failed", "quota_exhausted"]
 QuotaLimitKind = Literal["tpd_exhausted", "rpd_exhausted"]
-EvalStage = Literal["investigation", "plan"]
+EvalStage = Literal["investigation", "plan", "code"]
 
 _QUOTA_FAILURE_REASONS = frozenset({"RATE_LIMIT_TPD_EXHAUSTED", "RATE_LIMIT_RPD_EXHAUSTED"})
 _DEFAULT_DATASET_PATH = _REPO_ROOT / "evaluation" / "investigation_cases.json"
@@ -97,6 +106,29 @@ class PlanCaseMetrics(BaseModel):
     plan_tokens: int = 0
 
 
+class CodeCaseMetrics(BaseModel):
+    """Deterministic coding evaluation metrics for investigated cases with approved plans."""
+
+    plan_approved: bool = False
+    edits_applied_first_try: bool = False
+    edits_applied_after_retry: bool = False
+    edits_applied: bool = False
+    retry_count: int = 0
+    scope_violation: bool = False
+    expected_files_hits: int = 0
+    expected_files_total: int = 0
+    diff_expected_file_recall: float | None = None
+    diff_files_changed: int = 0
+    diff_lines_added: int = 0
+    diff_lines_removed: int = 0
+    static_checks_executed: bool = False
+    static_checks_passed: bool = False
+    coding_llm_calls: int = 0
+    coding_tokens: int = 0
+    sandbox_duration_ms: int = 0
+    coding_failure_reason: str | None = None
+
+
 class CaseMetrics(BaseModel):
     """Deterministic scoring and telemetry for one case evaluation run."""
 
@@ -125,6 +157,7 @@ class CaseMetrics(BaseModel):
     latency_ms: float = 0.0
     failure_reason: str | None = None
     plan_metrics: PlanCaseMetrics | None = None
+    code_metrics: CodeCaseMetrics | None = None
     recorded_at: str
 
 
@@ -172,6 +205,26 @@ class ModelAggregateMetrics(BaseModel):
     plan_mean_files: float | None = None
     plan_total_llm_calls: int = 0
     plan_total_tokens: int = 0
+    code_applicable_cases: int = 0
+    code_approved_plan_cases: int = 0
+    code_edits_applied_first_try_count: int = 0
+    code_edits_applied_after_retry_count: int = 0
+    code_edits_applied_total_count: int = 0
+    code_scope_violation_count: int = 0
+    code_expected_files_hits_total: int = 0
+    code_expected_files_total: int = 0
+    code_diff_recall_applicable_cases: int = 0
+    code_diff_recall_micro: float | None = None
+    code_diff_recall_macro: float | None = None
+    code_total_diff_files: int = 0
+    code_total_lines_added: int = 0
+    code_total_lines_removed: int = 0
+    code_static_checks_executed_count: int = 0
+    code_static_checks_passed_count: int = 0
+    code_total_llm_calls: int = 0
+    code_total_tokens: int = 0
+    code_total_sandbox_duration_ms: int = 0
+    code_mean_sandbox_duration_ms: float | None = None
 
 
 class EvalStore(BaseModel):
@@ -193,6 +246,15 @@ class PipelineCaseOutcome(BaseModel):
     plan_metadata: PlanArtifactMetadata | None = None
     plan_llm_calls: int = 0
     plan_tokens: int = 0
+    plan_approved: bool = False
+    code_edits_metadata: CodeEditsArtifactMetadata | None = None
+    code_diff_metadata: CodeDiffArtifactMetadata | None = None
+    static_check_report: StaticCheckReport | None = None
+    code_llm_calls: int = 0
+    code_tokens: int = 0
+    sandbox_duration_ms: int = 0
+    code_retry_count: int = 0
+    coding_failure_reason: str | None = None
     llm_calls: int = 0
     tokens: int = 0
     latency_ms: float = 0.0
@@ -387,6 +449,58 @@ def score_case_plan(
     )
 
 
+def score_case_code(
+    case: EvalCase,
+    *,
+    plan_approved: bool,
+    code_edits: CodeEditsArtifactMetadata | None = None,
+    code_diff: CodeDiffArtifactMetadata | None = None,
+    static_checks: StaticCheckReport | None = None,
+    retry_count: int = 0,
+    coding_llm_calls: int = 0,
+    coding_tokens: int = 0,
+    sandbox_duration_ms: int = 0,
+    coding_failure_reason: str | None = None,
+) -> CodeCaseMetrics:
+    """Deterministically score Phase 5 coding output for an investigated case."""
+    expected_norm = [normalize_repo_path(p) for p in case.expected_files if p.strip()]
+    expected_set = set(dict.fromkeys(expected_norm))
+
+    effective_retry = code_edits.retry_count if code_edits is not None else max(0, retry_count)
+    applied = code_diff is not None or code_edits is not None
+    applied_first = applied and effective_retry == 0
+    applied_after_retry = applied and effective_retry > 0
+
+    diff_paths = (
+        {normalize_repo_path(f.path) for f in code_diff.files if f.path.strip()}
+        if code_diff is not None
+        else set()
+    )
+    hits = len(expected_set & diff_paths) if code_diff is not None else 0
+    recall: float | None = hits / len(expected_set) if expected_set else None
+
+    return CodeCaseMetrics(
+        plan_approved=plan_approved,
+        edits_applied_first_try=applied_first,
+        edits_applied_after_retry=applied_after_retry,
+        edits_applied=applied,
+        retry_count=effective_retry,
+        scope_violation=(coding_failure_reason == "SCOPE_VIOLATION"),
+        expected_files_hits=hits,
+        expected_files_total=len(expected_set),
+        diff_expected_file_recall=recall,
+        diff_files_changed=code_diff.files_changed if code_diff is not None else 0,
+        diff_lines_added=code_diff.insertions if code_diff is not None else 0,
+        diff_lines_removed=code_diff.deletions if code_diff is not None else 0,
+        static_checks_executed=static_checks is not None,
+        static_checks_passed=bool(static_checks.passed) if static_checks is not None else False,
+        coding_llm_calls=coding_llm_calls,
+        coding_tokens=coding_tokens,
+        sandbox_duration_ms=max(0, sandbox_duration_ms),
+        coding_failure_reason=coding_failure_reason,
+    )
+
+
 def score_case_report(
     case: EvalCase,
     report: InvestigationReport,
@@ -401,6 +515,7 @@ def score_case_report(
     tokens: int | None = None,
     stage: EvalStage = "investigation",
     plan_metrics: PlanCaseMetrics | None = None,
+    code_metrics: CodeCaseMetrics | None = None,
 ) -> CaseMetrics:
     """Deterministically score a single InvestigationReport against an EvalCase."""
     expected_norm = [normalize_repo_path(p) for p in case.expected_files if p.strip()]
@@ -453,6 +568,7 @@ def score_case_report(
         latency_ms=round(latency_ms, 2),
         failure_reason=None,
         plan_metrics=plan_metrics,
+        code_metrics=code_metrics,
         recorded_at=datetime.now(UTC).isoformat(),
     )
 
@@ -557,6 +673,45 @@ def aggregate_model_metrics(
     plan_total_calls = sum(pm.plan_llm_calls for pm in plan_entries)
     plan_total_tokens = sum(pm.plan_tokens for pm in plan_entries)
 
+    code_entries = [
+        e.code_metrics
+        for e in deduped
+        if e.status != "quota_exhausted" and e.code_metrics is not None
+    ]
+    code_applicable = len(code_entries)
+    code_approved_count = sum(1 for cm in code_entries if cm.plan_approved)
+    code_first_try = sum(1 for cm in code_entries if cm.edits_applied_first_try)
+    code_after_retry = sum(1 for cm in code_entries if cm.edits_applied_after_retry)
+    code_applied_total = sum(1 for cm in code_entries if cm.edits_applied)
+    code_scope_violations = sum(1 for cm in code_entries if cm.scope_violation)
+    code_recall_entries = [
+        cm for cm in code_entries if cm.plan_approved and cm.diff_expected_file_recall is not None
+    ]
+    code_hits_total = sum(cm.expected_files_hits for cm in code_recall_entries)
+    code_exp_total = sum(cm.expected_files_total for cm in code_recall_entries)
+    code_recall_micro = code_hits_total / code_exp_total if code_exp_total > 0 else None
+    code_recall_macro = (
+        sum(
+            float(cm.diff_expected_file_recall)
+            for cm in code_recall_entries
+            if cm.diff_expected_file_recall is not None
+        )
+        / len(code_recall_entries)
+        if code_recall_entries
+        else None
+    )
+    code_diff_files = sum(cm.diff_files_changed for cm in code_entries)
+    code_added = sum(cm.diff_lines_added for cm in code_entries)
+    code_removed = sum(cm.diff_lines_removed for cm in code_entries)
+    code_checks_exec = sum(1 for cm in code_entries if cm.static_checks_executed)
+    code_checks_pass = sum(
+        1 for cm in code_entries if cm.static_checks_executed and cm.static_checks_passed
+    )
+    code_calls = sum(cm.coding_llm_calls for cm in code_entries)
+    code_tokens = sum(cm.coding_tokens for cm in code_entries)
+    code_dur_total = sum(cm.sandbox_duration_ms for cm in code_entries)
+    code_dur_mean = round(code_dur_total / code_applicable, 2) if code_applicable > 0 else None
+
     return ModelAggregateMetrics(
         model=model,
         dataset=dataset.dataset,
@@ -599,6 +754,26 @@ def aggregate_model_metrics(
         plan_mean_files=plan_mean_files,
         plan_total_llm_calls=plan_total_calls,
         plan_total_tokens=plan_total_tokens,
+        code_applicable_cases=code_applicable,
+        code_approved_plan_cases=code_approved_count,
+        code_edits_applied_first_try_count=code_first_try,
+        code_edits_applied_after_retry_count=code_after_retry,
+        code_edits_applied_total_count=code_applied_total,
+        code_scope_violation_count=code_scope_violations,
+        code_expected_files_hits_total=code_hits_total,
+        code_expected_files_total=code_exp_total,
+        code_diff_recall_applicable_cases=len(code_recall_entries),
+        code_diff_recall_micro=code_recall_micro,
+        code_diff_recall_macro=code_recall_macro,
+        code_total_diff_files=code_diff_files,
+        code_total_lines_added=code_added,
+        code_total_lines_removed=code_removed,
+        code_static_checks_executed_count=code_checks_exec,
+        code_static_checks_passed_count=code_checks_pass,
+        code_total_llm_calls=code_calls,
+        code_total_tokens=code_tokens,
+        code_total_sandbox_duration_ms=code_dur_total,
+        code_mean_sandbox_duration_ms=code_dur_mean,
     )
 
 
@@ -860,6 +1035,163 @@ def render_markdown_summary(dataset: EvalDataset, store: EvalStore) -> str:
         )
         lines.append("")
 
+    if any(aggregates[m].code_applicable_cases > 0 for m in models):
+        lines.append(f"## Code Evaluation (`--stage code`) — `{dataset.dataset}`")
+        lines.append("")
+        lines.extend([header, separator])
+        lines.append(
+            _row(
+                "Code cases evaluated (`expected_outcome=investigated`)",
+                [
+                    f"{aggregates[m].code_applicable_cases}/{aggregates[m].dataset_total_cases}"
+                    for m in models
+                ],
+            )
+        )
+        lines.append(
+            _row(
+                "Approved plans (eval harness)",
+                [
+                    _fmt_ratio(
+                        aggregates[m].code_approved_plan_cases,
+                        aggregates[m].code_applicable_cases,
+                    )
+                    for m in models
+                ],
+            )
+        )
+        lines.append(
+            _row(
+                "Edits applied (first try)",
+                [
+                    _fmt_ratio(
+                        aggregates[m].code_edits_applied_first_try_count,
+                        aggregates[m].code_approved_plan_cases,
+                    )
+                    for m in models
+                ],
+            )
+        )
+        lines.append(
+            _row(
+                "Edits applied (after 1 retry)",
+                [
+                    _fmt_ratio(
+                        aggregates[m].code_edits_applied_after_retry_count,
+                        aggregates[m].code_approved_plan_cases,
+                    )
+                    for m in models
+                ],
+            )
+        )
+        lines.append(
+            _row(
+                "Edits applied (total)",
+                [
+                    _fmt_ratio(
+                        aggregates[m].code_edits_applied_total_count,
+                        aggregates[m].code_approved_plan_cases,
+                    )
+                    for m in models
+                ],
+            )
+        )
+        lines.append(
+            _row(
+                "Scope violations",
+                [
+                    _fmt_ratio(
+                        aggregates[m].code_scope_violation_count,
+                        aggregates[m].code_approved_plan_cases,
+                    )
+                    for m in models
+                ],
+            )
+        )
+        lines.append(
+            _row(
+                "Expected files recall in diff (micro)",
+                [
+                    _fmt_ratio(
+                        aggregates[m].code_expected_files_hits_total,
+                        aggregates[m].code_expected_files_total,
+                    )
+                    for m in models
+                ],
+            )
+        )
+        lines.append(
+            _row(
+                "Expected files recall in diff (macro)",
+                [
+                    _fmt_macro(
+                        aggregates[m].code_diff_recall_macro,
+                        aggregates[m].code_diff_recall_applicable_cases,
+                    )
+                    for m in models
+                ],
+            )
+        )
+        lines.append(
+            _row(
+                "Diff size (files / +lines / -lines)",
+                [
+                    f"{aggregates[m].code_total_diff_files} files "
+                    f"(+{aggregates[m].code_total_lines_added} / "
+                    f"-{aggregates[m].code_total_lines_removed}, "
+                    f"n={aggregates[m].code_approved_plan_cases})"
+                    for m in models
+                ],
+            )
+        )
+        lines.append(
+            _row(
+                "Static check pass rate",
+                [
+                    _fmt_ratio(
+                        aggregates[m].code_static_checks_passed_count,
+                        aggregates[m].code_static_checks_executed_count,
+                    )
+                    for m in models
+                ],
+            )
+        )
+        lines.append(
+            _row(
+                "Coding LLM calls",
+                [
+                    f"{aggregates[m].code_total_llm_calls} "
+                    f"(n={aggregates[m].code_approved_plan_cases})"
+                    for m in models
+                ],
+            )
+        )
+        lines.append(
+            _row(
+                "Coding tokens",
+                [
+                    f"{aggregates[m].code_total_tokens} "
+                    f"(n={aggregates[m].code_approved_plan_cases})"
+                    for m in models
+                ],
+            )
+        )
+        lines.append(
+            _row(
+                "Mean sandbox duration (ms)",
+                [
+                    (
+                        f"{aggregates[m].code_mean_sandbox_duration_ms:.1f} ms "
+                        f"(n={aggregates[m].code_applicable_cases})"
+                        if aggregates[m].code_mean_sandbox_duration_ms is not None
+                        else "N/A (n=0)"
+                    )
+                    for m in models
+                ],
+            )
+        )
+        lines.append("")
+
     for model in models:
         agg = aggregates[model]
         entries = _latest_entries_by_case(by_model[model])
@@ -1042,7 +1374,23 @@ async def execute_evaluation(
                     plan_llm_calls=outcome.plan_llm_calls,
                     plan_tokens=outcome.plan_tokens,
                 )
-                if stage == "plan" and case.expected_outcome == "investigated"
+                if stage in {"plan", "code"} and case.expected_outcome == "investigated"
+                else None
+            )
+            code_metrics = (
+                score_case_code(
+                    case,
+                    plan_approved=outcome.plan_approved,
+                    code_edits=outcome.code_edits_metadata,
+                    code_diff=outcome.code_diff_metadata,
+                    static_checks=outcome.static_check_report,
+                    retry_count=outcome.code_retry_count,
+                    coding_llm_calls=outcome.code_llm_calls,
+                    coding_tokens=outcome.code_tokens,
+                    sandbox_duration_ms=outcome.sandbox_duration_ms,
+                    coding_failure_reason=outcome.coding_failure_reason,
+                )
+                if stage == "code" and case.expected_outcome == "investigated"
                 else None
             )
             metrics = score_case_report(
@@ -1058,9 +1406,31 @@ async def execute_evaluation(
                 tokens=outcome.tokens,
                 stage=stage,
                 plan_metrics=plan_metrics,
+                code_metrics=code_metrics,
             )
             store.results[cache_key] = metrics
         else:
+            code_metrics_failed = (
+                score_case_code(
+                    case,
+                    plan_approved=outcome.plan_approved,
+                    code_edits=outcome.code_edits_metadata,
+                    code_diff=outcome.code_diff_metadata,
+                    static_checks=outcome.static_check_report,
+                    retry_count=outcome.code_retry_count,
+                    coding_llm_calls=outcome.code_llm_calls,
+                    coding_tokens=outcome.code_tokens,
+                    sandbox_duration_ms=outcome.sandbox_duration_ms,
+                    coding_failure_reason=outcome.coding_failure_reason or outcome.failure_reason,
+                )
+                if (
+                    stage == "code"
+                    and outcome.status == "failed"
+                    and case.expected_outcome == "investigated"
+                    and outcome.plan_approved
+                )
+                else None
+            )
             metrics = CaseMetrics(
                 case_id=case.id,
                 issue_number=case.issue_number,
@@ -1086,6 +1456,7 @@ async def execute_evaluation(
                 tokens=outcome.tokens,
                 latency_ms=round(outcome.latency_ms, 2),
                 failure_reason=outcome.failure_reason,
+                code_metrics=code_metrics_failed,
                 recorded_at=datetime.now(UTC).isoformat(),
             )
             store.results[cache_key] = metrics
@@ -1120,19 +1491,82 @@ async def execute_evaluation(
     )
 
 
+async def approve_eval_plan_programmatically(
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    run_id: uuid.UUID,
+    reviewer_id: uuid.UUID,
+    allow_eval_plan_approval: bool,
+) -> Approval | None:
+    """Eval-only programmatic plan approval helper.
+
+    SECURITY: Gated behind `--allow-eval-plan-approval` and restricted to
+    `evaluation/investigation/run_eval.py`. Never callable from the product API or UI.
+    """
+    if not allow_eval_plan_approval:
+        raise EvalConfigurationError(
+            "Programmatic plan approval requires explicit --allow-eval-plan-approval flag"
+        )
+    async with session_factory() as session:
+        approval = (
+            await session.execute(
+                select(Approval)
+                .where(
+                    Approval.run_id == run_id,
+                    Approval.approval_type == "plan_approval",
+                    Approval.status == "pending",
+                )
+                .order_by(Approval.created_at.desc(), Approval.id.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if approval is None:
+            return None
+        approval.decision = "approved"
+        approval.status = "approved"
+        approval.decided_by = reviewer_id
+        approval.decided_at = datetime.now(UTC)
+        approval.comment = "[eval-harness] programmatic approval under --allow-eval-plan-approval"
+        session.add(
+            AgentEvent(
+                run_id=run_id,
+                agent="evaluation",
+                event_type="plan_decision_recorded",
+                payload={
+                    "approval_id": str(approval.id),
+                    "decision": "approved",
+                    "plan_version": approval.plan_version,
+                    "plan_hash": approval.plan_hash,
+                    "eval_harness": True,
+                },
+            )
+        )
+        await session.commit()
+        return approval
+
+
 async def _run_cli_live(args: argparse.Namespace) -> int:
+    stage: EvalStage = args.stage
+    allow_eval_plan_approval = bool(getattr(args, "allow_eval_plan_approval", False))
+    if stage == "code" and not args.dry_run and not allow_eval_plan_approval:
+        raise EvalConfigurationError(
+            "--stage code requires explicit --allow-eval-plan-approval "
+            "(eval-only flag; never used by product UI)"
+        )
+
     load_dotenv(_REPO_ROOT / ".env", override=False)
     owner, repo_name = parse_repo_full_name(os.environ.get("EVAL_REPO_FULL_NAME"))
     dataset = load_dataset(Path(args.dataset))
     settings: WorkerSettings = load_worker_settings()
     output_dir = Path(args.output_dir)
     case_ids = args.cases.split(",") if args.cases else None
-    stage: EvalStage = args.stage
-    prompt_version = (
-        PROMPT_VERSION
-        if stage == "investigation"
-        else f"{PROMPT_VERSION}+{PLANNING_PROMPT_VERSION}"
-    )
+
+    if stage == "investigation":
+        prompt_version = PROMPT_VERSION
+    elif stage == "plan":
+        prompt_version = f"{PROMPT_VERSION}+{PLANNING_PROMPT_VERSION}"
+    else:
+        prompt_version = f"{PROMPT_VERSION}+{PLANNING_PROMPT_VERSION}+{CODING_PROMPT_VERSION}"
 
     if args.dry_run:
         sha = args.commit_sha or "dry-run-head"
@@ -1287,7 +1721,9 @@ async def _run_cli_live(args: argparse.Namespace) -> int:
                 )
                 await session.commit()
 
-            run_plan_stage = stage == "plan" and case.expected_outcome == "investigated"
+            run_plan_stage = stage in {"plan", "code"} and case.expected_outcome == "investigated"
+            run_code_stage = stage == "code" and case.expected_outcome == "investigated"
+            plan_approved = False
             try:
                 await run_investigation_async(
                     str(task_id),
@@ -1299,6 +1735,24 @@ async def _run_cli_live(args: argparse.Namespace) -> int:
                     router=router,
                     stop_after_investigation=not run_plan_stage,
                 )
+                if run_code_stage:
+                    eval_approval = await approve_eval_plan_programmatically(
+                        session_factory,
+                        run_id=run_id,
+                        reviewer_id=user.id,
+                        allow_eval_plan_approval=allow_eval_plan_approval,
+                    )
+                    if eval_approval is not None:
+                        plan_approved = True
+                        await run_resume_async(
+                            str(run_id),
+                            str(eval_approval.id),
+                            settings=settings,
+                            session_factory=session_factory,
+                            redis_client=redis_client,
+                            github_client=github_client,
+                            router=router,
+                        )
             except RateLimitExceededError as exc:
                 elapsed_ms = (time.perf_counter() - started) * 1000.0
                 if exc.limit_kind in {"tpd_exhausted", "rpd_exhausted"}:
@@ -1355,6 +1809,51 @@ async def _run_cli_live(args: argparse.Namespace) -> int:
                     if run_plan_stage
                     else None
                 )
+                edits_art = (
+                    (
+                        await session.execute(
+                            select(Artifact)
+                            .where(
+                                Artifact.run_id == run_id,
+                                Artifact.artifact_type == "code_edits",
+                            )
+                            .order_by(Artifact.created_at.desc())
+                            .limit(1)
+                        )
+                    ).scalar_one_or_none()
+                    if run_code_stage
+                    else None
+                )
+                diff_art = (
+                    (
+                        await session.execute(
+                            select(Artifact)
+                            .where(
+                                Artifact.run_id == run_id,
+                                Artifact.artifact_type == "code_diff",
+                            )
+                            .order_by(Artifact.created_at.desc())
+                            .limit(1)
+                        )
+                    ).scalar_one_or_none()
+                    if run_code_stage
+                    else None
+                )
+                checks_art = (
+                    (
+                        await session.execute(
+                            select(Artifact)
+                            .where(
+                                Artifact.run_id == run_id,
+                                Artifact.artifact_type == "static_check_report",
+                            )
+                            .order_by(Artifact.created_at.desc())
+                            .limit(1)
+                        )
+                    ).scalar_one_or_none()
+                    if run_code_stage
+                    else None
+                )
                 events = (
                     (await session.execute(select(AgentEvent).where(AgentEvent.run_id == run_id)))
                     .scalars()
@@ -1365,22 +1864,53 @@ async def _run_cli_live(args: argparse.Namespace) -> int:
             tokens = 0
             plan_llm_calls = 0
             plan_tokens = 0
+            code_llm_calls = 0
+            code_tokens = 0
+            sandbox_ts: list[datetime] = []
             detected_quota: QuotaLimitKind | None = _quota_kind_from_reason(db_task.failure_reason)
             for ev in events:
+                if ev.event_type in {"sandbox_created", "sandbox_destroyed"}:
+                    sandbox_ts.append(ev.created_at)
                 if ev.event_type == "llm_call" and isinstance(ev.payload, dict):
                     llm_calls += 1
                     total = ev.payload.get("total_tokens")
                     if isinstance(total, int | float):
                         tokens += int(total)
-                    if ev.payload.get("node") in {"create_plan", "repair_plan"}:
+                    node_name = str(ev.payload.get("node") or "")
+                    if node_name in {"create_plan", "repair_plan"}:
                         plan_llm_calls += 1
                         if isinstance(total, int | float):
                             plan_tokens += int(total)
+                    elif node_name.startswith("generate_edits"):
+                        code_llm_calls += 1
+                        if isinstance(total, int | float):
+                            code_tokens += int(total)
                 elif ev.event_type == "run_failed" and isinstance(ev.payload, dict):
                     detected_quota = detected_quota or _quota_kind_from_reason(
                         db_task.failure_reason,
                         ev.payload,
                     )
+
+            sandbox_duration_ms = (
+                max(0, int(round((max(sandbox_ts) - min(sandbox_ts)).total_seconds() * 1000)))
+                if len(sandbox_ts) >= 2
+                else 0
+            )
+            code_edits_meta = (
+                CodeEditsArtifactMetadata.model_validate(edits_art.artifact_metadata)
+                if edits_art is not None
+                else None
+            )
+            code_diff_meta = (
+                CodeDiffArtifactMetadata.model_validate(diff_art.artifact_metadata)
+                if diff_art is not None
+                else None
+            )
+            checks_meta = (
+                StaticCheckReport.model_validate(checks_art.artifact_metadata)
+                if checks_art is not None
+                else None
+            )
 
             if db_task.failure_reason in _QUOTA_FAILURE_REASONS or detected_quota is not None:
                 return PipelineCaseOutcome(
@@ -1413,6 +1943,30 @@ async def _run_cli_live(args: argparse.Namespace) -> int:
                 if plan_art is not None
                 else None
             )
+            if run_code_stage and db_task.status == TaskStatus.FAILED:
+                return PipelineCaseOutcome(
+                    status="failed",
+                    task_id=str(task_id),
+                    run_id=str(run_id),
+                    commit_sha=report.metadata.commit_sha or target_sha,
+                    report=report,
+                    plan_metadata=plan_meta,
+                    plan_llm_calls=plan_llm_calls,
+                    plan_tokens=plan_tokens,
+                    plan_approved=plan_approved,
+                    code_edits_metadata=code_edits_meta,
+                    code_diff_metadata=code_diff_meta,
+                    static_check_report=checks_meta,
+                    code_llm_calls=code_llm_calls,
+                    code_tokens=code_tokens,
+                    sandbox_duration_ms=sandbox_duration_ms,
+                    coding_failure_reason=db_task.failure_reason,
+                    llm_calls=llm_calls or report.metadata.llm_calls,
+                    tokens=tokens or report.metadata.tokens,
+                    latency_ms=elapsed_ms,
+                    failure_reason=db_task.failure_reason,
+                )
+
             return PipelineCaseOutcome(
                 status="completed",
                 task_id=str(task_id),
@@ -1422,6 +1976,13 @@ async def _run_cli_live(args: argparse.Namespace) -> int:
                 plan_metadata=plan_meta,
                 plan_llm_calls=plan_llm_calls,
                 plan_tokens=plan_tokens,
+                plan_approved=plan_approved,
+                code_edits_metadata=code_edits_meta,
+                code_diff_metadata=code_diff_meta,
+                static_check_report=checks_meta,
+                code_llm_calls=code_llm_calls,
+                code_tokens=code_tokens,
+                sandbox_duration_ms=sandbox_duration_ms,
                 llm_calls=llm_calls or report.metadata.llm_calls,
                 tokens=tokens or report.metadata.tokens,
                 latency_ms=elapsed_ms,
@@ -1511,9 +2072,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--stage",
-        choices=("investigation", "plan"),
+        choices=("investigation", "plan", "code"),
         default="investigation",
-        help="Evaluation stage: 'investigation' (Phase 3) or 'plan' (Phase 4 planning).",
+        help="Evaluation stage: 'investigation' (Phase 3), 'plan' (Phase 4), or 'code' (Phase 5).",
+    )
+    parser.add_argument(
+        "--allow-eval-plan-approval",
+        action="store_true",
+        help=(
+            "Eval-only flag authorizing programmatic plan approval during --stage code runs. "
+            "Never used by the product API or UI."
+        ),
     )
     return parser
 

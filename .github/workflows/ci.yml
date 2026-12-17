@@ -300,8 +300,8 @@ jobs:
       - name: Mypy strict type check
         run: uv run mypy .
 
-      - name: Run pytest (local bare git repo only)
-        run: uv run pytest -v
+      - name: Run pytest (mocked Docker & local bare git repo only)
+        run: uv run pytest -v -m "not docker"
 
   shared-schemas:
     name: Shared Schemas (lint, types, pytest)

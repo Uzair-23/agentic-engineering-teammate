@@ -1,8 +1,8 @@
-.PHONY: up down logs migrate seed smee eval \
+.PHONY: up down logs migrate seed smee eval eval-plan eval-code \
 	lint lint-api lint-worker lint-eval lint-github-client lint-repo-tools lint-sandbox-worker lint-shared-schemas lint-web \
 	format-api format-worker format-eval format-github-client format-repo-tools format-sandbox-worker format-shared-schemas \
 	typecheck typecheck-api typecheck-worker typecheck-eval typecheck-github-client typecheck-repo-tools typecheck-sandbox-worker typecheck-shared-schemas typecheck-web \
-	test test-api test-worker test-eval test-github-client test-repo-tools test-sandbox-worker test-shared-schemas test-web build-web check sandbox-images sandbox-selftest
+	test test-api test-worker test-eval test-github-client test-repo-tools test-sandbox-worker test-sandbox-docker test-shared-schemas test-web build-web check sandbox-images sandbox-selftest
 
 up:
 	docker compose up -d --build
@@ -112,7 +112,10 @@ test-repo-tools:
 	cd packages/repo-tools && uv run pytest -v
 
 test-sandbox-worker:
-	cd services/sandbox-worker && uv run pytest -v
+	cd services/sandbox-worker && uv run pytest -v -m "not docker"
+
+test-sandbox-docker: sandbox-images
+	cd services/sandbox-worker && uv run pytest -v -m docker
 
 test-shared-schemas:
 	cd packages/shared-schemas && uv run pytest -v
@@ -127,6 +130,9 @@ eval:
 
 eval-plan:
 	cd services/agent-worker && uv run python ../../evaluation/investigation/run_eval.py --stage plan $(EVAL_ARGS)
+
+eval-code:
+	cd services/agent-worker && uv run python ../../evaluation/investigation/run_eval.py --stage code $(EVAL_ARGS)
 
 build-web:
 	cd apps/web && npm run build
