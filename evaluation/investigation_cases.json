@@ -1,0 +1,19 @@
+{
+  "dataset": "textkit-sample-v1",
+  "cases": [
+    {
+      "id": "c1-precise",
+      "issue_number": 1,
+      "expected_outcome": "investigated",
+      "expected_files": ["src/textkit/slicing.py"],
+      "notes": "root cause is in truncate()"
+    },
+    {
+      "id": "c6-vague",
+      "issue_number": 8,
+      "expected_outcome": "needs_clarification",
+      "expected_files": [],
+      "notes": "no actionable detail"
+    }
+  ]
+}
