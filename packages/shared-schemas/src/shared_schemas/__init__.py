@@ -1,5 +1,17 @@
 """Shared Pydantic schemas across API, agent-worker, and sandbox-worker."""
 
+from shared_schemas.coding import (
+    CodeDiffArtifactMetadata,
+    CodeDiffFileStat,
+    CodeEditsArtifactMetadata,
+    EditOperation,
+    FileEdit,
+    GeneratedEditsBatch,
+    StaticCheckEntry,
+    StaticCheckReport,
+    TextReplacement,
+    compute_canonical_hash,
+)
 from shared_schemas.command_policy import (
     ALLOWED_PYTEST_BOOLEAN_FLAGS,
     CommandPolicyError,
@@ -33,9 +45,15 @@ from shared_schemas.plan import (
 
 __all__ = [
     "ALLOWED_PYTEST_BOOLEAN_FLAGS",
+    "CodeDiffArtifactMetadata",
+    "CodeDiffFileStat",
+    "CodeEditsArtifactMetadata",
     "CodeEvidence",
     "CommandPolicyError",
     "CommandValidationResult",
+    "EditOperation",
+    "FileEdit",
+    "GeneratedEditsBatch",
     "ImplementationPlan",
     "InvestigationFact",
     "InvestigationHypothesis",
@@ -52,6 +70,10 @@ __all__ = [
     "PlanTestAction",
     "PlanValidationResult",
     "RelevantFile",
+    "StaticCheckEntry",
+    "StaticCheckReport",
+    "TextReplacement",
+    "compute_canonical_hash",
     "compute_plan_hash",
     "ensure_allowed_command",
     "is_allowed_command",

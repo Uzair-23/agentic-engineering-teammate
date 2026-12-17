@@ -88,8 +88,15 @@ class WorkerSettings(BaseSettings):
     NODE_TOKEN_BUDGET_REFINE: int = Field(default=6000, gt=0)
     NODE_TOKEN_BUDGET_CREATE_PLAN: int = Field(default=12000, gt=0)
     NODE_TOKEN_BUDGET_REPAIR_PLAN: int = Field(default=5000, gt=0)
+    NODE_TOKEN_BUDGET_GENERATE_EDITS: int = Field(default=9000, gt=0)
     PLAN_MAX_STEPS: int = Field(default=12, ge=1)
     PLAN_MAX_FILES: int = Field(default=10, ge=1)
+    CODING_MAX_FILES: int = Field(default=10, ge=1, le=50)
+    CODING_MAX_REPLACEMENTS_PER_FILE: int = Field(default=10, ge=1, le=50)
+    CODING_MAX_EDIT_CHARS: int = Field(default=24000, ge=100, le=200000)
+    CODING_MIN_OLD_TEXT_CHARS: int = Field(default=10, ge=1, le=200)
+    CODING_MAX_DIFF_LINES: int = Field(default=500, ge=10, le=10000)
+    CODING_MAX_DIFF_BYTES: int = Field(default=65536, ge=1024, le=1048576)
     APPROVAL_TIMEOUT_MINUTES: int = Field(default=1440, ge=1)
     LLM_REQUEST_TIMEOUT_SECONDS: float = Field(gt=0.0)
     LLM_RATE_LIMIT_MAX_WAIT_SECONDS: float = Field(default=65.0, ge=0.0)
@@ -115,6 +122,10 @@ class WorkerSettings(BaseSettings):
     REPO_MAX_SIZE_MB: int = Field(default=50, ge=1)
     REPO_MAX_FILE_COUNT: int = Field(default=1000, ge=1)
     CHECKOUT_TIMEOUT_SECONDS: float = Field(default=120.0, gt=0.0)
+
+    SANDBOX_MANAGER_URL: Annotated[AnyHttpUrl | None, BeforeValidator(_empty_to_none)] = None
+    SANDBOX_API_TOKEN: Annotated[SecretStr | None, BeforeValidator(_empty_to_none)] = None
+    SANDBOX_CLIENT_TIMEOUT_SECONDS: float = Field(default=130.0, gt=0.0)
 
     ENVIRONMENT: Annotated[Environment, BeforeValidator(_normalize_lower)] = "development"
     LOG_LEVEL: Annotated[LogLevel, BeforeValidator(_normalize_upper)] = "INFO"
@@ -147,7 +158,19 @@ class WorkerSettings(BaseSettings):
             "refine": self.NODE_TOKEN_BUDGET_REFINE,
             "create_plan": self.NODE_TOKEN_BUDGET_CREATE_PLAN,
             "repair_plan": self.NODE_TOKEN_BUDGET_REPAIR_PLAN,
+            "generate_edits": self.NODE_TOKEN_BUDGET_GENERATE_EDITS,
         }
+
+    def require_sandbox_client_config(self) -> tuple[str, str]:
+        """Return validated (SANDBOX_MANAGER_URL, SANDBOX_API_TOKEN) for coding stages."""
+        if self.SANDBOX_MANAGER_URL is None:
+            raise ConfigurationError("SANDBOX_MANAGER_URL must be configured for sandbox calls")
+        if self.SANDBOX_API_TOKEN is None or not self.SANDBOX_API_TOKEN.get_secret_value().strip():
+            raise ConfigurationError("SANDBOX_API_TOKEN must be configured for sandbox calls")
+        return (
+            str(self.SANDBOX_MANAGER_URL).rstrip("/"),
+            self.SANDBOX_API_TOKEN.get_secret_value().strip(),
+        )
 
     @model_validator(mode="after")
     def _validate_provider_keys(self) -> WorkerSettings:
