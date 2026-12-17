@@ -5,7 +5,12 @@ from typing import Any, Literal
 from uuid import UUID
 
 from pydantic import AnyHttpUrl, BaseModel, ConfigDict, EmailStr, Field
-from shared_schemas import ImplementationPlan, PlanValidationResult
+from shared_schemas import (
+    CodeDiffFileStat,
+    ImplementationPlan,
+    PlanValidationResult,
+    StaticCheckReport,
+)
 
 from app.models.enums import TaskStatus
 
@@ -162,6 +167,16 @@ class TaskRunSummary(BaseModel):
     model: str | None = None
 
 
+class TaskCodingSummary(BaseModel):
+    """Deterministic Phase 5 coding and static-check summary of a task's latest run."""
+
+    files_changed: int = 0
+    lines_added: int = 0
+    lines_removed: int = 0
+    static_checks_passed: bool | None = None
+    sandbox_duration_ms: int | None = None
+
+
 class TaskRead(BaseModel):
     """Serialized task state."""
 
@@ -180,6 +195,7 @@ class TaskRead(BaseModel):
     created_at: datetime
     updated_at: datetime
     run_summary: TaskRunSummary | None = None
+    coding_summary: TaskCodingSummary | None = None
 
 
 class EventRead(BaseModel):
@@ -264,3 +280,41 @@ class PlanDecisionResponse(BaseModel):
     decided_at: datetime | None = None
     expires_at: datetime | None = None
     applied_at: datetime | None = None
+
+
+class TaskDiffRead(BaseModel):
+    """Latest code_diff artifact with file stats, content hash, and static check results."""
+
+    artifact_id: UUID
+    run_id: UUID
+    created_at: datetime
+    base_sha: str
+    branch_name: str
+    files_changed: int
+    lines_added: int
+    lines_removed: int
+    files: list[CodeDiffFileStat]
+    diff_text: str
+    truncated: bool
+    content_hash: str
+    static_check_report: StaticCheckReport | None = None
+
+
+class ToolExecutionRead(BaseModel):
+    """Serialized ToolExecution audit row with truncated stdout/stderr output."""
+
+    id: UUID
+    run_id: UUID
+    tool_name: str
+    operation: str | None = None
+    command: str | None = None
+    target_paths: list[str] = Field(default_factory=list)
+    status: str
+    exit_code: int | None = None
+    stdout: str = ""
+    stderr: str = ""
+    output_truncated: bool = False
+    duration_ms: int | None = None
+    resource_usage: dict[str, Any] | None = None
+    error_code: str | None = None
+    created_at: datetime

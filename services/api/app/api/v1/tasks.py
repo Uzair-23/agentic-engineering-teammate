@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import math
 from datetime import UTC, datetime
-from typing import Annotated, NoReturn, cast
+from typing import Annotated, Any, NoReturn, cast
 from uuid import UUID
 
 import structlog
@@ -20,7 +20,12 @@ from github_client import (
     Unauthorized,
 )
 from pydantic import ValidationError
-from shared_schemas import InvestigationReport, PlanArtifactMetadata
+from shared_schemas import (
+    CodeDiffArtifactMetadata,
+    InvestigationReport,
+    PlanArtifactMetadata,
+    StaticCheckReport,
+)
 from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 
@@ -42,6 +47,7 @@ from app.models import (
     Task,
     TaskRun,
     TaskStatus,
+    ToolExecution,
 )
 from app.schemas import (
     EventRead,
@@ -51,10 +57,13 @@ from app.schemas import (
     PlanDecisionResponse,
     PlanVersionRead,
     StoredPlanDecision,
+    TaskCodingSummary,
     TaskCreate,
+    TaskDiffRead,
     TaskPlanRead,
     TaskRead,
     TaskRunSummary,
+    ToolExecutionRead,
 )
 from app.services.issue_snapshot import build_issue_snapshot
 from app.services.task_queue import CANCEL_FLAG_TTL_SECONDS, cancel_flag_key
@@ -500,12 +509,33 @@ def _coerce_int(value: object) -> int:
     return 0
 
 
+_SANDBOX_TOOL_NAMES = (
+    "list_workspace_files",
+    "read_workspace_file",
+    "search_workspace",
+    "apply_patch",
+    "get_git_diff",
+    "run_allowed_command",
+)
+_EXECUTION_LOG_MAX_CHARS = 2048
+
+
+def _truncate_log_text(
+    value: object, max_chars: int = _EXECUTION_LOG_MAX_CHARS
+) -> tuple[str, bool]:
+    if not isinstance(value, str):
+        return "", False
+    if len(value) <= max_chars:
+        return value, False
+    return value[:max_chars], True
+
+
 async def _load_run_summaries(
     session: DbSession,
     task_ids: list[UUID],
-) -> dict[UUID, TaskRunSummary]:
+) -> tuple[dict[UUID, TaskRunSummary], dict[UUID, TaskCodingSummary | None]]:
     if not task_ids:
-        return {}
+        return {}, {}
 
     run_rows = (
         await session.execute(
@@ -521,8 +551,9 @@ async def _load_run_summaries(
             latest_run_by_task[run_task_id] = run_id
 
     if not latest_run_by_task:
-        return {}
+        return {}, {}
 
+    run_ids = list(latest_run_by_task.values())
     run_to_task = {run_id: task_id for task_id, run_id in latest_run_by_task.items()}
     llm_counts: dict[UUID, int] = {task_id: 0 for task_id in latest_run_by_task}
     token_totals: dict[UUID, int] = {task_id: 0 for task_id in latest_run_by_task}
@@ -532,7 +563,7 @@ async def _load_run_summaries(
         await session.execute(
             select(AgentEvent.run_id, AgentEvent.payload)
             .where(
-                AgentEvent.run_id.in_(list(run_to_task.keys())),
+                AgentEvent.run_id.in_(run_ids),
                 AgentEvent.event_type == "llm_call",
             )
             .order_by(AgentEvent.created_at.asc(), AgentEvent.id.asc())
@@ -558,7 +589,79 @@ async def _load_run_summaries(
             if isinstance(model_name, str) and model_name:
                 latest_models[target_task_id] = model_name
 
-    return {
+    latest_diff_meta: dict[UUID, dict[str, Any]] = {}
+    latest_checks_meta: dict[UUID, dict[str, Any]] = {}
+    artifact_rows = (
+        await session.execute(
+            select(Artifact.run_id, Artifact.artifact_type, Artifact.artifact_metadata)
+            .where(
+                Artifact.run_id.in_(run_ids),
+                Artifact.artifact_type.in_(["code_diff", "static_check_report"]),
+            )
+            .order_by(Artifact.created_at.desc(), Artifact.id.desc())
+        )
+    ).all()
+    for row in artifact_rows:
+        if not isinstance(row, tuple) or len(row) != 3:
+            continue
+        art_run_id, art_type, art_meta = row
+        if not isinstance(art_run_id, UUID) or not isinstance(art_meta, dict):
+            continue
+        target_task_id = run_to_task.get(art_run_id)
+        if target_task_id is None:
+            continue
+        if art_type == "code_diff" and target_task_id not in latest_diff_meta:
+            latest_diff_meta[target_task_id] = art_meta
+        elif art_type == "static_check_report" and target_task_id not in latest_checks_meta:
+            latest_checks_meta[target_task_id] = art_meta
+
+    sandbox_timestamps: dict[UUID, list[datetime]] = {}
+    lifecycle_rows = (
+        await session.execute(
+            select(AgentEvent.run_id, AgentEvent.created_at)
+            .where(
+                AgentEvent.run_id.in_(run_ids),
+                AgentEvent.event_type.in_(["sandbox_created", "sandbox_destroyed"]),
+            )
+            .order_by(AgentEvent.created_at.asc(), AgentEvent.id.asc())
+        )
+    ).all()
+    for row in lifecycle_rows:
+        if not isinstance(row, tuple) or len(row) != 2:
+            continue
+        ev_run_id, ev_ts = row
+        if not isinstance(ev_run_id, UUID) or not isinstance(ev_ts, datetime):
+            continue
+        target_task_id = run_to_task.get(ev_run_id)
+        if target_task_id is not None:
+            sandbox_timestamps.setdefault(target_task_id, []).append(ev_ts)
+
+    sandbox_tool_durations: dict[UUID, int] = {}
+    has_sandbox_tools: set[UUID] = set()
+    tool_rows = (
+        await session.execute(
+            select(ToolExecution.run_id, ToolExecution.duration_ms).where(
+                ToolExecution.run_id.in_(run_ids),
+                ToolExecution.tool_name.in_(_SANDBOX_TOOL_NAMES),
+            )
+        )
+    ).all()
+    for row in tool_rows:
+        if not isinstance(row, tuple) or len(row) != 2:
+            continue
+        tool_run_id, duration_val = row
+        if not isinstance(tool_run_id, UUID):
+            continue
+        target_task_id = run_to_task.get(tool_run_id)
+        if target_task_id is None:
+            continue
+        has_sandbox_tools.add(target_task_id)
+        if isinstance(duration_val, int) and duration_val >= 0:
+            sandbox_tool_durations[target_task_id] = (
+                sandbox_tool_durations.get(target_task_id, 0) + duration_val
+            )
+
+    run_summaries = {
         task_id: TaskRunSummary(
             llm_calls=llm_counts[task_id],
             tokens=token_totals[task_id],
@@ -566,6 +669,38 @@ async def _load_run_summaries(
         )
         for task_id in latest_run_by_task
     }
+
+    coding_summaries: dict[UUID, TaskCodingSummary | None] = {}
+    for task_id in latest_run_by_task:
+        diff_meta = latest_diff_meta.get(task_id)
+        checks_meta = latest_checks_meta.get(task_id)
+        ts_list = sandbox_timestamps.get(task_id, [])
+        tool_present = task_id in has_sandbox_tools
+
+        if diff_meta is None and checks_meta is None and not ts_list and not tool_present:
+            coding_summaries[task_id] = None
+            continue
+
+        sandbox_duration_ms: int | None = None
+        if len(ts_list) >= 2:
+            sandbox_duration_ms = max(
+                0, int(round((max(ts_list) - min(ts_list)).total_seconds() * 1000))
+            )
+        elif tool_present:
+            sandbox_duration_ms = sandbox_tool_durations.get(task_id, 0)
+
+        passed_raw = checks_meta.get("passed") if checks_meta is not None else None
+        static_passed = passed_raw if isinstance(passed_raw, bool) else None
+
+        coding_summaries[task_id] = TaskCodingSummary(
+            files_changed=_coerce_int(diff_meta.get("files_changed")) if diff_meta else 0,
+            lines_added=_coerce_int(diff_meta.get("insertions")) if diff_meta else 0,
+            lines_removed=_coerce_int(diff_meta.get("deletions")) if diff_meta else 0,
+            static_checks_passed=static_passed,
+            sandbox_duration_ms=sandbox_duration_ms,
+        )
+
+    return run_summaries, coding_summaries
 
 
 @router.get("", response_model=PaginatedResponse[TaskRead])
@@ -597,11 +732,14 @@ async def list_tasks(
         .scalars()
         .all()
     )
-    summaries = await _load_run_summaries(session, [row.id for row in rows])
+    summaries, coding_summaries = await _load_run_summaries(session, [row.id for row in rows])
     return PaginatedResponse[TaskRead](
         items=[
             TaskRead.model_validate(row).model_copy(
-                update={"run_summary": summaries.get(row.id, TaskRunSummary())}
+                update={
+                    "run_summary": summaries.get(row.id, TaskRunSummary()),
+                    "coding_summary": coding_summaries.get(row.id),
+                }
             )
             for row in rows
         ],
@@ -619,9 +757,12 @@ async def get_task(
 ) -> TaskRead:
     """Return a single task owned by the current user."""
     task = await _get_owned_task(session, task_id, current_user.id)
-    summaries = await _load_run_summaries(session, [task.id])
+    summaries, coding_summaries = await _load_run_summaries(session, [task.id])
     return TaskRead.model_validate(task).model_copy(
-        update={"run_summary": summaries.get(task.id, TaskRunSummary())}
+        update={
+            "run_summary": summaries.get(task.id, TaskRunSummary()),
+            "coding_summary": coding_summaries.get(task.id),
+        }
     )
 
 
@@ -699,6 +840,172 @@ async def list_task_events(
     rows = (await session.execute(events_stmt)).scalars().all()
     return PaginatedResponse[EventRead](
         items=[EventRead.model_validate(row) for row in rows],
+        total=total,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.get("/{task_id}/diff", response_model=TaskDiffRead)
+async def get_task_diff(
+    task_id: UUID,
+    current_user: CurrentUser,
+    session: DbSession,
+) -> TaskDiffRead:
+    """Return the latest code_diff artifact (with stats, hash, and static checks) for a task."""
+    await _get_owned_task(session, task_id, current_user.id)
+
+    diff_artifact = (
+        await session.execute(
+            select(Artifact)
+            .join(TaskRun, Artifact.run_id == TaskRun.id)
+            .where(
+                TaskRun.task_id == task_id,
+                Artifact.artifact_type == "code_diff",
+            )
+            .order_by(Artifact.created_at.desc(), Artifact.id.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if diff_artifact is None:
+        _typed_error(
+            status.HTTP_404_NOT_FOUND,
+            "diff_not_found",
+            "Code diff artifact not found",
+        )
+
+    try:
+        diff_meta = CodeDiffArtifactMetadata.model_validate(diff_artifact.artifact_metadata)
+    except ValidationError as exc:
+        _LOGGER.error(
+            "invalid_code_diff_artifact",
+            task_id=str(task_id),
+            artifact_id=str(diff_artifact.id),
+            error=str(exc),
+        )
+        _typed_error(
+            status.HTTP_500_INTERNAL_SERVER_ERROR,
+            "invalid_code_diff",
+            "Stored code diff artifact failed schema validation",
+        )
+
+    checks_artifact = (
+        await session.execute(
+            select(Artifact)
+            .where(
+                Artifact.run_id == diff_artifact.run_id,
+                Artifact.artifact_type == "static_check_report",
+            )
+            .order_by(Artifact.created_at.desc(), Artifact.id.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    checks_report: StaticCheckReport | None = None
+    if checks_artifact is not None:
+        try:
+            checks_report = StaticCheckReport.model_validate(checks_artifact.artifact_metadata)
+        except ValidationError as exc:
+            _LOGGER.warning(
+                "invalid_static_check_report_artifact",
+                task_id=str(task_id),
+                artifact_id=str(checks_artifact.id),
+                error=str(exc),
+            )
+
+    return TaskDiffRead(
+        artifact_id=diff_artifact.id,
+        run_id=diff_artifact.run_id,
+        created_at=diff_artifact.created_at,
+        base_sha=diff_meta.base_sha,
+        branch_name=diff_meta.branch_name,
+        files_changed=diff_meta.files_changed,
+        lines_added=diff_meta.insertions,
+        lines_removed=diff_meta.deletions,
+        files=diff_meta.files,
+        diff_text=diff_meta.diff_text,
+        truncated=diff_meta.truncated,
+        content_hash=diff_meta.content_hash,
+        static_check_report=checks_report,
+    )
+
+
+@router.get("/{task_id}/executions", response_model=PaginatedResponse[ToolExecutionRead])
+async def list_task_executions(
+    task_id: UUID,
+    current_user: CurrentUser,
+    session: DbSession,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> PaginatedResponse[ToolExecutionRead]:
+    """Return chronological ToolExecution audit rows with truncated outputs for a task."""
+    await _get_owned_task(session, task_id, current_user.id)
+
+    total = int(
+        (
+            await session.execute(
+                select(func.count())
+                .select_from(ToolExecution)
+                .join(TaskRun, ToolExecution.run_id == TaskRun.id)
+                .where(TaskRun.task_id == task_id)
+            )
+        ).scalar_one()
+    )
+
+    rows = (
+        (
+            await session.execute(
+                select(ToolExecution)
+                .join(TaskRun, ToolExecution.run_id == TaskRun.id)
+                .where(TaskRun.task_id == task_id)
+                .order_by(ToolExecution.created_at.asc(), ToolExecution.id.asc())
+                .limit(limit)
+                .offset(offset)
+            )
+        )
+        .scalars()
+        .all()
+    )
+
+    items: list[ToolExecutionRead] = []
+    for row in rows:
+        summary = row.input_summary if isinstance(row.input_summary, dict) else {}
+        stdout_text, out_trunc = _truncate_log_text(summary.get("stdout"))
+        stderr_text, err_trunc = _truncate_log_text(summary.get("stderr"))
+        stored_trunc = bool(summary.get("output_truncated"))
+        raw_paths = summary.get("target_paths")
+        target_paths = (
+            [str(p) for p in raw_paths if isinstance(p, str)] if isinstance(raw_paths, list) else []
+        )
+        exit_code_raw = summary.get("exit_code")
+        exit_code = exit_code_raw if isinstance(exit_code_raw, int) else None
+        raw_resource = summary.get("resource_usage")
+        resource_usage = raw_resource if isinstance(raw_resource, dict) else None
+        raw_operation = summary.get("operation")
+        raw_command = summary.get("command")
+        raw_error_code = summary.get("error_code")
+
+        items.append(
+            ToolExecutionRead(
+                id=row.id,
+                run_id=row.run_id,
+                tool_name=row.tool_name,
+                operation=raw_operation if isinstance(raw_operation, str) else None,
+                command=raw_command if isinstance(raw_command, str) else None,
+                target_paths=target_paths,
+                status=row.status,
+                exit_code=exit_code,
+                stdout=stdout_text,
+                stderr=stderr_text,
+                output_truncated=bool(stored_trunc or out_trunc or err_trunc),
+                duration_ms=row.duration_ms,
+                resource_usage=resource_usage,
+                error_code=raw_error_code if isinstance(raw_error_code, str) else None,
+                created_at=row.created_at,
+            )
+        )
+
+    return PaginatedResponse[ToolExecutionRead](
+        items=items,
         total=total,
         limit=limit,
         offset=offset,
