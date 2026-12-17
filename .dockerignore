@@ -19,11 +19,13 @@ service-account*.json
 **/.ruff_cache/
 
 services/api/tests/
+services/agent-worker/tests/
+services/agent-worker/scripts/
 services/sandbox-worker/tests/
 packages/github-client/tests/
+packages/shared-schemas/tests/
 
 apps/
-services/agent-worker/
 docs/
 scripts/
 
