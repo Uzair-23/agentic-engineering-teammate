@@ -37,6 +37,19 @@ class InvestigationState(TypedDict, total=False):
     approval_id: str | None
     approval_decision: str | None
 
+    sandbox_run_id: str | None
+    sandbox_active: bool
+    sandbox_branch: str | None
+    sandbox_base_sha: str | None
+    inspected_context_artifact_id: str | None
+    candidate_edits_artifact_id: str | None
+    edit_retry_count: int
+    edit_error_feedback: str | None
+    code_edits_artifact_id: str | None
+    code_diff_artifact_id: str | None
+    static_check_report_artifact_id: str | None
+    static_checks_passed: bool | None
+
     candidate_paths: list[str]
     needs_clarification_early: bool
     out_of_scope_early: bool

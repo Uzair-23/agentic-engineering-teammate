@@ -528,6 +528,7 @@ async def test_pause_approve_and_resume_from_checkpoint(tmp_path: Path) -> None:
         cleanup_fn=cleanup,
         router=router,
         checkpointer=saver,
+        stop_after_plan=True,
     )
 
     assert resumed_stage == "planning_approved"
@@ -675,6 +676,7 @@ async def test_revise_flow_generates_v2_and_pauses_with_new_approval(tmp_path: P
         redis_client=redis,  # type: ignore[arg-type]
         router=router,
         checkpointer=saver,
+        stop_after_plan=True,
     )
     assert final_stage == "planning_approved"
     assert task.status.value == TaskStatus.PLANNING_APPROVED.value
@@ -868,8 +870,36 @@ def test_structural_graph_enforces_approval_gate_before_any_coding_node(tmp_path
     for edge in drawable.edges:
         adj.setdefault(edge.source, set()).add(edge.target)
 
-    # 1. Verify no coding-related nodes exist without passing through await_plan_approval
-    coding_keywords = ("coding", "sandbox", "implement", "patch", "edit", "apply", "create_pr")
+    # 1. Verify all Phase 5 coding nodes exist and require passing through await_plan_approval
+    expected_coding_nodes = (
+        "coding_entry",
+        "create_sandbox",
+        "inspect_files",
+        "generate_edits",
+        "validate_edits",
+        "apply_edits",
+        "inspect_diff",
+        "static_checks",
+        "finalize_coding",
+    )
+    for required_node in expected_coding_nodes:
+        assert required_node in drawable.nodes, f"Missing coding node {required_node!r}"
+
+    coding_keywords = (
+        "coding",
+        "sandbox",
+        "inspect_files",
+        "inspect_diff",
+        "generate_edits",
+        "validate_edits",
+        "apply_edits",
+        "static_checks",
+        "implement",
+        "patch",
+        "edit",
+        "apply",
+        "create_pr",
+    )
     for node_id in drawable.nodes:
         lowered = node_id.lower()
         if any(kw in lowered for kw in coding_keywords):
@@ -884,7 +914,8 @@ def test_structural_graph_enforces_approval_gate_before_any_coding_node(tmp_path
                 assert curr != node_id, f"Coding node {node_id!r} reachable without approval"
                 queue.extend(adj.get(curr, set()))
 
-    # 2. Verify await_plan_approval is present and cannot be bypassed
+    # 2. Verify await_plan_approval is present, feeds coding_entry, and cannot be bypassed
     assert "await_plan_approval" in drawable.nodes
+    assert "coding_entry" in adj.get("await_plan_approval", set())
     assert "await_plan_approval" in adj.get("validate_plan", set())
     assert "__end__" not in adj.get("create_plan", set())

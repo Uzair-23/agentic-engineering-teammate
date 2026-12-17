@@ -4,11 +4,11 @@ import math
 import re
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import UUID
 
 from app.models import AgentEvent, Approval, Artifact, Task, TaskRun, TaskStatus
@@ -31,6 +31,7 @@ from shared_schemas import (
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from graphs.coding import build_coding_nodes
 from llm.base import LLMRequest
 from llm.errors import BudgetExceededError
 from policies.plan_validation import validate_plan_against_repo
@@ -255,8 +256,9 @@ def build_investigation_graph(
     tool_cache: RepositoryToolCache | None = None,
     on_before_node: Callable[[str], Awaitable[None]] | None = None,
     stop_after_investigation: bool = False,
+    include_coding: bool = True,
 ) -> CompiledStateGraph[InvestigationState, Any, Any, Any]:
-    """Compile the Phase 3/4 LangGraph investigation and planning workflow."""
+    """Compile the Phase 3/4/5 LangGraph investigation, planning, and coding workflow."""
     cache = tool_cache if tool_cache is not None else RepositoryToolCache()
 
     async def _enter_node(node_name: str, state: InvestigationState) -> None:
@@ -352,8 +354,13 @@ def build_investigation_graph(
             ),
         )
 
+        resolved_commit_sha = (
+            meta.commit_sha
+            if (meta.commit_sha and re.fullmatch(r"[0-9a-f]{40}", meta.commit_sha.strip().lower()))
+            else report.commit_sha
+        )
         recon_payload = {
-            "commit_sha": meta.commit_sha,
+            "commit_sha": resolved_commit_sha,
             "metadata": meta.model_dump(mode="json"),
             "file_paths": [entry.path for entry in inventory.files],
             "total_files": inventory.total_scanned,
@@ -368,7 +375,7 @@ def build_investigation_graph(
         )
         return {
             "repo_path": repo_path,
-            "commit_sha": meta.commit_sha,
+            "commit_sha": resolved_commit_sha,
             "repo_recon_artifact_id": str(art_id),
             "current_stage": "repository_recon",
         }
@@ -1473,10 +1480,20 @@ def build_investigation_graph(
 
     def _route_after_approval(
         state: InvestigationState,
-    ) -> Literal["create_plan", "__end__"]:
-        if state.get("approval_decision") == "revision_requested":
+    ) -> Literal["create_plan", "coding_entry", "__end__"]:
+        decision = state.get("approval_decision")
+        if decision == "revision_requested":
             return "create_plan"
+        if decision == "approved" and include_coding:
+            return "coding_entry"
         return "__end__"
+
+    def _route_after_apply_edits(
+        state: InvestigationState,
+    ) -> Literal["generate_edits", "inspect_diff"]:
+        if state.get("current_stage") == "apply_edits_retry":
+            return "generate_edits"
+        return "inspect_diff"
 
     graph: StateGraph[InvestigationState, Any, Any, Any] = StateGraph(InvestigationState)
     graph.add_node("understand_issue", understand_issue_node)
@@ -1491,6 +1508,25 @@ def build_investigation_graph(
         graph.add_node("create_plan", create_plan_node)
         graph.add_node("validate_plan", validate_plan_node)
         graph.add_node("await_plan_approval", await_plan_approval_node)
+        if include_coding:
+            coding_nodes = build_coding_nodes(ctx)
+
+            def _wrap_coding_node(
+                node_name: str,
+                fn: Callable[[InvestigationState], Awaitable[dict[str, Any]]],
+            ) -> Callable[[InvestigationState], Coroutine[Any, Any, dict[str, Any]]]:
+                async def _node(state: InvestigationState) -> dict[str, Any]:
+                    if on_before_node is not None:
+                        await on_before_node(node_name)
+                    return await fn(state)
+
+                return _node
+
+            for coding_node_name, coding_node_fn in coding_nodes.items():
+                graph.add_node(
+                    coding_node_name,
+                    cast(Any, _wrap_coding_node(coding_node_name, coding_node_fn)),
+                )
 
     graph.add_edge(START, "understand_issue")
     graph.add_conditional_edges(
@@ -1529,8 +1565,30 @@ def build_investigation_graph(
         graph.add_conditional_edges(
             "await_plan_approval",
             _route_after_approval,
-            {"create_plan": "create_plan", "__end__": END},
+            (
+                {
+                    "create_plan": "create_plan",
+                    "coding_entry": "coding_entry",
+                    "__end__": END,
+                }
+                if include_coding
+                else {"create_plan": "create_plan", "__end__": END}
+            ),
         )
+        if include_coding:
+            graph.add_edge("coding_entry", "create_sandbox")
+            graph.add_edge("create_sandbox", "inspect_files")
+            graph.add_edge("inspect_files", "generate_edits")
+            graph.add_edge("generate_edits", "validate_edits")
+            graph.add_edge("validate_edits", "apply_edits")
+            graph.add_conditional_edges(
+                "apply_edits",
+                _route_after_apply_edits,
+                {"generate_edits": "generate_edits", "inspect_diff": "inspect_diff"},
+            )
+            graph.add_edge("inspect_diff", "static_checks")
+            graph.add_edge("static_checks", "finalize_coding")
+            graph.add_edge("finalize_coding", END)
 
     return graph.compile(checkpointer=checkpointer)
 
@@ -1672,13 +1730,19 @@ async def resume_plan_approval_pipeline(
     *,
     approval_id: UUID,
     checkpointer: BaseCheckpointSaver[Any] | None = None,
+    on_before_node: Callable[[str], Awaitable[None]] | None = None,
+    stop_after_plan: bool = False,
 ) -> PipelineResult:
-    """Resume a checkpointed workflow paused at `await_plan_approval`."""
+    """Resume a checkpointed workflow paused at `await_plan_approval` (or mid-coding)."""
     from worker.runner import PipelineResult, WorkerStageError
 
     async def _resume_with_checkpointer(saver: BaseCheckpointSaver[Any]) -> PipelineResult:
         compiled = build_investigation_graph(
-            ctx, checkpointer=saver, stop_after_investigation=False
+            ctx,
+            checkpointer=saver,
+            on_before_node=on_before_node,
+            stop_after_investigation=False,
+            include_coding=not stop_after_plan,
         )
         config: Any = {"configurable": {"thread_id": str(ctx.run_id)}}
         existing_state = await compiled.aget_state(config)
@@ -1689,10 +1753,11 @@ async def resume_plan_approval_pipeline(
                 stage="await_plan_approval",
             )
 
-        final_state = await compiled.ainvoke(
-            Command(resume={"approval_id": str(approval_id)}),
-            config=config,
+        has_interrupt = any(bool(task_item.interrupts) for task_item in existing_state.tasks)
+        invoke_input: Any = (
+            Command(resume={"approval_id": str(approval_id)}) if has_interrupt else None
         )
+        final_state = await compiled.ainvoke(invoke_input, config=config)
         post_state = await compiled.aget_state(config)
         if "__interrupt__" in final_state or bool(post_state.next):
             return PipelineResult(
@@ -1711,6 +1776,22 @@ async def resume_plan_approval_pipeline(
                 "Implementation plan failed deterministic validation",
                 failure_reason="PLAN_INVALID",
                 stage="validate_plan",
+            )
+
+        if final_state.get("current_stage") == "coding_complete":
+            return PipelineResult(
+                current_stage="coding_complete",
+                task_status=TaskStatus.CODING,
+                details={
+                    "approval_id": str(approval_id),
+                    "plan_artifact_id": final_state.get("plan_artifact_id"),
+                    "code_edits_artifact_id": final_state.get("code_edits_artifact_id"),
+                    "code_diff_artifact_id": final_state.get("code_diff_artifact_id"),
+                    "static_check_report_artifact_id": final_state.get(
+                        "static_check_report_artifact_id"
+                    ),
+                    "static_checks_passed": final_state.get("static_checks_passed"),
+                },
             )
 
         decision = final_state.get("approval_decision")

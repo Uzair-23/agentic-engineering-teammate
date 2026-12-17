@@ -28,6 +28,7 @@ from llm import (
     RedisDailyQuotaStore,
     create_router,
 )
+from tools.sandbox_client import SandboxClient, SandboxClientError, SandboxTimeoutError
 from worker.audit import AuditRecorder
 
 _LOGGER = structlog.get_logger("agent_worker.worker.runner")
@@ -92,6 +93,7 @@ class PipelineResult:
         "plan_validated",
         "await_plan_approval",
         "planning_approved",
+        "coding_complete",
         "needs_clarification",
     ]
     task_status: TaskStatus = TaskStatus.ANALYZING
@@ -116,6 +118,8 @@ class WorkerExecutionContext:
     ensure_checkout: Callable[[], Awaitable[CheckoutReport]]
     checkout_report: CheckoutReport | None = None
     current_stage: str = "analyzing"
+    sandbox_client: SandboxClient | None = None
+    active_sandbox_run_id: str | None = None
 
 
 CheckoutFn = Callable[..., Awaitable[CheckoutReport]]
@@ -510,6 +514,10 @@ async def run_investigation_async(
             failure_reason = "BUDGET_EXHAUSTED"
         elif isinstance(exc, RateLimitExceededError):
             failure_reason = f"RATE_LIMIT_{exc.limit_kind.upper()}"
+        elif isinstance(exc, SandboxTimeoutError):
+            failure_reason = "SANDBOX_TIMEOUT"
+        elif isinstance(exc, SandboxClientError):
+            failure_reason = "SANDBOX_ERROR"
         else:
             failure_reason = getattr(exc, "failure_reason", None) or (
                 "configuration_error" if isinstance(exc, ConfigurationError) else type(exc).__name__
@@ -617,6 +625,9 @@ async def run_resume_async(
     cleanup_fn: CleanupFn = cleanup,
     router: LLMRouter | None = None,
     checkpointer: Any = None,
+    sandbox_client: SandboxClient | None = None,
+    on_before_node: Callable[[str], Awaitable[None]] | None = None,
+    stop_after_plan: bool = False,
 ) -> str:
     """Resume a paused run using the persisted Approval row as source of truth."""
     resolved_settings = settings if settings is not None else load_worker_settings()
@@ -648,6 +659,8 @@ async def run_resume_async(
 
     owns_github = False
     resolved_github: CheckoutGitHubClient | None = github_client
+    owns_sandbox_client = False
+    resolved_sandbox_client: SandboxClient | None = sandbox_client
     lock_key = run_lock_key(run_uuid)
     lock_acquired = False
     run_dir: Path | None = None
@@ -704,6 +717,8 @@ async def run_resume_async(
                     approval_id=str(approval.id),
                 )
                 return "skipped_pending"
+
+            approval_decision_value = approval.decision
 
             repo_row = (
                 await session.execute(
@@ -792,6 +807,21 @@ async def run_resume_async(
                 on_rate_limit_wait=_on_wait,
             )
 
+        if (
+            resolved_sandbox_client is None
+            and approval_decision_value == "approved"
+            and not stop_after_plan
+        ):
+            sb_url, sb_token = resolved_settings.require_sandbox_client_config()
+            resolved_sandbox_client = SandboxClient(
+                base_url=sb_url,
+                api_token=sb_token,
+                timeout_seconds=resolved_settings.SANDBOX_CLIENT_TIMEOUT_SECONDS,
+                audit=audit,
+                db_run_id=run_uuid,
+            )
+            owns_sandbox_client = True
+
         ctx = WorkerExecutionContext(
             settings=resolved_settings,
             task_id=task_uuid,
@@ -805,11 +835,14 @@ async def run_resume_async(
             check_cancelled=_check_cancelled,
             ensure_checkout=_ensure_checkout,
             current_stage=current_stage,
+            sandbox_client=resolved_sandbox_client,
         )
         result = await resume_plan_approval_pipeline(
             ctx,
             approval_id=approval_uuid,
             checkpointer=checkpointer,
+            on_before_node=on_before_node,
+            stop_after_plan=stop_after_plan,
         )
         return result.current_stage
 
@@ -829,6 +862,10 @@ async def run_resume_async(
             failure_reason = "BUDGET_EXHAUSTED"
         elif isinstance(exc, RateLimitExceededError):
             failure_reason = f"RATE_LIMIT_{exc.limit_kind.upper()}"
+        elif isinstance(exc, SandboxTimeoutError):
+            failure_reason = "SANDBOX_TIMEOUT"
+        elif isinstance(exc, SandboxClientError):
+            failure_reason = "SANDBOX_ERROR"
         else:
             failure_reason = getattr(exc, "failure_reason", None) or (
                 "configuration_error" if isinstance(exc, ConfigurationError) else type(exc).__name__
@@ -873,6 +910,34 @@ async def run_resume_async(
         return "failed"
 
     finally:
+        if (
+            resolved_sandbox_client is not None
+            and ctx is not None
+            and ctx.active_sandbox_run_id is not None
+        ):
+            sb_run_id = ctx.active_sandbox_run_id
+            try:
+                destroyed = await resolved_sandbox_client.destroy_sandbox(sb_run_id)
+                ctx.active_sandbox_run_id = None
+                await audit.record_event(
+                    run_uuid,
+                    agent="coder",
+                    event_type="sandbox_destroyed",
+                    payload={
+                        "sandbox_run_id": sb_run_id,
+                        "destroyed": destroyed,
+                        "cleanup": "runner_finally",
+                    },
+                )
+            except Exception as cleanup_exc:
+                _LOGGER.warning(
+                    "sandbox_destroy_failed",
+                    run_id=str(run_uuid),
+                    sandbox_run_id=sb_run_id,
+                    error_type=type(cleanup_exc).__name__,
+                )
+        if owns_sandbox_client and resolved_sandbox_client is not None:
+            await resolved_sandbox_client.aclose()
         candidate_dir = (
             run_dir
             if run_dir is not None
