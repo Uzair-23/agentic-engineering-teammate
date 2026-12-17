@@ -7,12 +7,18 @@ from uuid import UUID
 from celery import Celery
 
 INVESTIGATION_TASK_NAME = "agent_worker.run_investigation"
+RESUME_TASK_NAME = "agent_worker.resume_run"
 CANCEL_FLAG_TTL_SECONDS = 7 * 24 * 3600
 
 
 def derive_celery_task_id(run_id: UUID | str) -> str:
     """Deterministically derive the Celery task ID from a TaskRun ID."""
     return f"run:{run_id}"
+
+
+def derive_resume_celery_task_id(approval_id: UUID | str) -> str:
+    """Deterministically derive the Celery task ID for an approval resume."""
+    return f"resume:{approval_id}"
 
 
 def cancel_flag_key(task_id: UUID | str) -> str:
@@ -25,6 +31,10 @@ class TaskEnqueuer(Protocol):
 
     async def enqueue_investigation(self, task_id: UUID, run_id: UUID) -> str:
         """Enqueue an investigation run and return the Celery task ID."""
+        ...
+
+    async def enqueue_resume(self, run_id: UUID, approval_id: UUID) -> str:
+        """Enqueue a checkpoint resume for a decided approval."""
         ...
 
     def close(self) -> None:
@@ -62,6 +72,20 @@ class CeleryTaskEnqueuer:
     async def enqueue_investigation(self, task_id: UUID, run_id: UUID) -> str:
         """Publish run_investigation without blocking the FastAPI event loop."""
         return await asyncio.to_thread(self._send_sync, task_id, run_id)
+
+    def _send_resume_sync(self, run_id: UUID, approval_id: UUID) -> str:
+        celery_task_id = derive_resume_celery_task_id(approval_id)
+        self._celery.send_task(
+            RESUME_TASK_NAME,
+            args=[str(run_id), str(approval_id)],
+            task_id=celery_task_id,
+            retry=False,
+        )
+        return celery_task_id
+
+    async def enqueue_resume(self, run_id: UUID, approval_id: UUID) -> str:
+        """Publish resume_run without blocking the FastAPI event loop."""
+        return await asyncio.to_thread(self._send_resume_sync, run_id, approval_id)
 
     def close(self) -> None:
         """Close the Celery broker connection pool."""

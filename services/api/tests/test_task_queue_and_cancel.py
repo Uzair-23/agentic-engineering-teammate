@@ -179,6 +179,9 @@ async def test_create_task_stays_created_and_logs_when_enqueue_fails() -> None:
         async def enqueue_investigation(self, _task_id: uuid.UUID, _run_id: uuid.UUID) -> str:
             raise ConnectionError("Redis broker unavailable")
 
+        async def enqueue_resume(self, _run_id: uuid.UUID, _approval_id: uuid.UUID) -> str:
+            raise ConnectionError("Redis broker unavailable")
+
         def close(self) -> None:
             return None
 

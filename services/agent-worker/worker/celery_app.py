@@ -23,6 +23,12 @@ def build_celery_app(broker_url: str | None = None) -> Celery:
         accept_content=["json"],
         result_serializer="json",
         broker_connection_retry_on_startup=True,
+        beat_schedule={
+            "sweep-approvals-every-minute": {
+                "task": "agent_worker.sweep_approvals",
+                "schedule": 60.0,
+            }
+        },
     )
     return app
 

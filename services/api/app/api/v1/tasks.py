@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import math
 from datetime import UTC, datetime
-from typing import Annotated, NoReturn
+from typing import Annotated, NoReturn, cast
 from uuid import UUID
 
 import structlog
@@ -20,8 +20,8 @@ from github_client import (
     Unauthorized,
 )
 from pydantic import ValidationError
-from shared_schemas import InvestigationReport
-from sqlalchemy import func, select
+from shared_schemas import InvestigationReport, PlanArtifactMetadata
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 
 from app.api.deps import (
@@ -35,6 +35,7 @@ from app.api.deps import (
 from app.core.config import Settings
 from app.models import (
     AgentEvent,
+    Approval,
     Artifact,
     GitHubInstallation,
     Repository,
@@ -42,7 +43,19 @@ from app.models import (
     TaskRun,
     TaskStatus,
 )
-from app.schemas import EventRead, PaginatedResponse, TaskCreate, TaskRead, TaskRunSummary
+from app.schemas import (
+    EventRead,
+    PaginatedResponse,
+    PlanApprovalSummary,
+    PlanDecisionRequest,
+    PlanDecisionResponse,
+    PlanVersionRead,
+    StoredPlanDecision,
+    TaskCreate,
+    TaskPlanRead,
+    TaskRead,
+    TaskRunSummary,
+)
 from app.services.issue_snapshot import build_issue_snapshot
 from app.services.task_queue import CANCEL_FLAG_TTL_SECONDS, cancel_flag_key
 
@@ -690,3 +703,378 @@ async def list_task_events(
         limit=limit,
         offset=offset,
     )
+
+
+_PLAN_MAX_REVISIONS = 2
+_PLAN_MAX_COMMENT_CHARS = 2000
+_DECISION_API_TO_DB: dict[str, StoredPlanDecision] = {
+    "approve": "approved",
+    "reject": "rejected",
+    "revise": "revision_requested",
+}
+
+
+def _to_plan_approval_summary(approval: Approval | None) -> PlanApprovalSummary | None:
+    if approval is None:
+        return None
+    decision_val = cast(StoredPlanDecision | None, approval.decision)
+    return PlanApprovalSummary(
+        approval_id=approval.id,
+        status=approval.status,
+        decision=decision_val,
+        comment=approval.comment,
+        decided_by=approval.decided_by,
+        decided_at=approval.decided_at,
+        expires_at=approval.expires_at,
+        applied_at=approval.applied_at,
+    )
+
+
+def _to_plan_decision_response(task_id: UUID, approval: Approval) -> PlanDecisionResponse:
+    assert approval.decision is not None
+    assert approval.plan_version is not None
+    assert approval.plan_hash is not None
+    return PlanDecisionResponse(
+        approval_id=approval.id,
+        task_id=task_id,
+        run_id=approval.run_id,
+        plan_artifact_id=approval.plan_artifact_id,
+        plan_version=approval.plan_version,
+        plan_hash=approval.plan_hash,
+        status=approval.status,
+        decision=cast(StoredPlanDecision, approval.decision),
+        comment=approval.comment,
+        decided_by=approval.decided_by,
+        decided_at=approval.decided_at,
+        expires_at=approval.expires_at,
+        applied_at=approval.applied_at,
+    )
+
+
+@router.get("/{task_id}/plan", response_model=TaskPlanRead)
+async def get_task_plan(
+    task_id: UUID,
+    current_user: CurrentUser,
+    session: DbSession,
+) -> TaskPlanRead:
+    """Return the latest implementation plan, validation warnings, and version/decision history."""
+    await _get_owned_task(session, task_id, current_user.id)
+
+    plan_artifacts = (
+        (
+            await session.execute(
+                select(Artifact)
+                .join(TaskRun, Artifact.run_id == TaskRun.id)
+                .where(
+                    TaskRun.task_id == task_id,
+                    Artifact.artifact_type == "implementation_plan",
+                )
+                .order_by(Artifact.created_at.asc(), Artifact.id.asc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+    if not plan_artifacts:
+        _typed_error(
+            status.HTTP_404_NOT_FOUND,
+            "plan_not_found",
+            "No implementation plan found for this task",
+        )
+
+    approvals = (
+        (
+            await session.execute(
+                select(Approval)
+                .join(TaskRun, Approval.run_id == TaskRun.id)
+                .where(
+                    TaskRun.task_id == task_id,
+                    Approval.approval_type == "plan_approval",
+                )
+                .order_by(Approval.created_at.asc(), Approval.id.asc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+
+    approvals_by_artifact: dict[UUID, Approval] = {}
+    approvals_by_version: dict[int, Approval] = {}
+    for appr in approvals:
+        if appr.plan_artifact_id is not None:
+            approvals_by_artifact[appr.plan_artifact_id] = appr
+        if appr.plan_version is not None:
+            approvals_by_version[appr.plan_version] = appr
+
+    history: list[PlanVersionRead] = []
+    for artifact in plan_artifacts:
+        try:
+            meta = PlanArtifactMetadata.model_validate(artifact.artifact_metadata)
+        except ValidationError as exc:
+            _LOGGER.error(
+                "invalid_plan_artifact",
+                task_id=str(task_id),
+                artifact_id=str(artifact.id),
+                error=str(exc),
+            )
+            _typed_error(
+                status.HTTP_500_INTERNAL_SERVER_ERROR,
+                "invalid_plan_artifact",
+                "Stored implementation plan failed schema validation",
+            )
+
+        linked_approval = approvals_by_artifact.get(artifact.id) or approvals_by_version.get(
+            meta.version
+        )
+        history.append(
+            PlanVersionRead(
+                artifact_id=artifact.id,
+                run_id=artifact.run_id,
+                version=meta.version,
+                content_hash=meta.content_hash,
+                created_at=artifact.created_at,
+                commit_sha=meta.commit_sha,
+                revision_round=meta.revision_round,
+                plan=meta.plan,
+                validation=meta.validation,
+                warnings=list(meta.validation.warnings),
+                expires_at=linked_approval.expires_at if linked_approval is not None else None,
+                approval=_to_plan_approval_summary(linked_approval),
+            )
+        )
+
+    return TaskPlanRead(
+        task_id=task_id,
+        latest=history[-1],
+        history=history,
+    )
+
+
+@router.post("/{task_id}/plan/decision", response_model=PlanDecisionResponse)
+async def decide_task_plan(
+    task_id: UUID,
+    payload: PlanDecisionRequest,
+    current_user: CurrentUser,
+    session: DbSession,
+    task_enqueuer: TaskEnqueuerDep,
+) -> PlanDecisionResponse:
+    """Atomically record a single human plan decision and enqueue checkpoint resumption."""
+    task = await _get_owned_task(session, task_id, current_user.id)
+
+    normalized_comment: str | None = None
+    if payload.comment is not None:
+        stripped = payload.comment.strip()
+        if len(stripped) > _PLAN_MAX_COMMENT_CHARS:
+            _typed_error(
+                status.HTTP_422_UNPROCESSABLE_CONTENT,
+                "invalid_comment",
+                f"Comment must be {_PLAN_MAX_COMMENT_CHARS} characters or fewer",
+            )
+        normalized_comment = stripped if stripped else None
+
+    if payload.decision == "revise" and not normalized_comment:
+        _typed_error(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            "invalid_revision_comment",
+            "A comment between 1 and 2000 characters is required when requesting revision",
+        )
+
+    latest_artifact = (
+        await session.execute(
+            select(Artifact)
+            .join(TaskRun, Artifact.run_id == TaskRun.id)
+            .where(
+                TaskRun.task_id == task_id,
+                Artifact.artifact_type == "implementation_plan",
+            )
+            .order_by(Artifact.created_at.desc(), Artifact.id.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if latest_artifact is None:
+        _typed_error(
+            status.HTTP_404_NOT_FOUND,
+            "plan_not_found",
+            "No implementation plan found for this task",
+        )
+
+    try:
+        latest_meta = PlanArtifactMetadata.model_validate(latest_artifact.artifact_metadata)
+    except ValidationError:
+        _typed_error(
+            status.HTTP_500_INTERNAL_SERVER_ERROR,
+            "invalid_plan_artifact",
+            "Stored implementation plan failed schema validation",
+        )
+
+    if payload.plan_version != latest_meta.version or payload.plan_hash != latest_meta.content_hash:
+        _typed_error(
+            status.HTTP_409_CONFLICT,
+            "plan_changed",
+            "Submitted plan_version or plan_hash does not match the current pending plan",
+        )
+
+    approval = (
+        await session.execute(
+            select(Approval)
+            .where(
+                Approval.plan_artifact_id == latest_artifact.id,
+                Approval.approval_type == "plan_approval",
+            )
+            .order_by(Approval.created_at.desc(), Approval.id.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if approval is None:
+        _typed_error(
+            status.HTTP_409_CONFLICT,
+            "approval_not_found",
+            "No plan approval gate exists for the current plan",
+        )
+
+    db_decision = _DECISION_API_TO_DB[payload.decision]
+    if payload.decision == "revise" and approval.decision is None:
+        prior_revisions = int(
+            (
+                await session.execute(
+                    select(func.count())
+                    .select_from(Approval)
+                    .join(TaskRun, Approval.run_id == TaskRun.id)
+                    .where(
+                        TaskRun.task_id == task_id,
+                        Approval.approval_type == "plan_approval",
+                        Approval.decision == "revision_requested",
+                    )
+                )
+            ).scalar_one()
+        )
+        if prior_revisions >= _PLAN_MAX_REVISIONS:
+            _typed_error(
+                status.HTTP_409_CONFLICT,
+                "revision_limit",
+                f"Maximum of {_PLAN_MAX_REVISIONS} plan revisions already reached",
+            )
+
+    update_stmt = (
+        update(Approval)
+        .where(
+            Approval.id == approval.id,
+            Approval.decision.is_(None),
+            Approval.status == "pending",
+            Approval.expires_at.is_not(None),
+            Approval.expires_at > func.now(),
+            Approval.plan_version == payload.plan_version,
+            Approval.plan_hash == payload.plan_hash,
+        )
+        .values(
+            decision=db_decision,
+            status=db_decision,
+            comment=normalized_comment,
+            decided_by=current_user.id,
+            decided_at=func.now(),
+            updated_at=func.now(),
+        )
+        .returning(Approval)
+    )
+    updated_approval = (
+        await session.execute(
+            update_stmt,
+            execution_options={"populate_existing": True},
+        )
+    ).scalar_one_or_none()
+
+    if updated_approval is None:
+        fresh = (
+            await session.execute(
+                select(Approval)
+                .where(Approval.id == approval.id)
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one_or_none()
+        if fresh is None:
+            _typed_error(
+                status.HTTP_409_CONFLICT,
+                "approval_not_found",
+                "Plan approval record no longer exists",
+            )
+
+        if fresh.plan_version != payload.plan_version or fresh.plan_hash != payload.plan_hash:
+            _typed_error(
+                status.HTTP_409_CONFLICT,
+                "plan_changed",
+                "Plan changed before the decision could be recorded",
+            )
+
+        if fresh.decision is not None:
+            is_identical_replay = (
+                fresh.decision == db_decision
+                and fresh.plan_version == payload.plan_version
+                and fresh.plan_hash == payload.plan_hash
+                and (fresh.comment or None) == normalized_comment
+            )
+            if is_identical_replay:
+                if fresh.applied_at is None:
+                    try:
+                        await task_enqueuer.enqueue_resume(fresh.run_id, fresh.id)
+                    except Exception as exc:
+                        _LOGGER.warning(
+                            "resume_replay_enqueue_failed",
+                            task_id=str(task.id),
+                            run_id=str(fresh.run_id),
+                            approval_id=str(fresh.id),
+                            error_type=type(exc).__name__,
+                        )
+                return _to_plan_decision_response(task.id, fresh)
+
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "code": "already_decided",
+                    "message": f"Plan approval was already decided as {fresh.decision!r}",
+                    "existing_decision": fresh.decision,
+                },
+            )
+
+        if fresh.status == "expired" or (
+            fresh.expires_at is not None and fresh.expires_at <= datetime.now(UTC)
+        ):
+            _typed_error(
+                status.HTTP_409_CONFLICT,
+                "approval_expired",
+                "Plan approval window has expired",
+            )
+
+        _typed_error(
+            status.HTTP_409_CONFLICT,
+            "plan_changed",
+            "Plan approval is no longer pending",
+        )
+
+    session.add(
+        AgentEvent(
+            run_id=updated_approval.run_id,
+            agent="api",
+            event_type="plan_decision_recorded",
+            payload={
+                "approval_id": str(updated_approval.id),
+                "decision": updated_approval.decision,
+                "plan_version": updated_approval.plan_version,
+                "plan_hash": updated_approval.plan_hash,
+                "decided_by": str(current_user.id),
+            },
+        )
+    )
+    await session.commit()
+
+    try:
+        await task_enqueuer.enqueue_resume(updated_approval.run_id, updated_approval.id)
+    except Exception as exc:
+        _LOGGER.error(
+            "resume_enqueue_failed",
+            task_id=str(task.id),
+            run_id=str(updated_approval.run_id),
+            approval_id=str(updated_approval.id),
+            error_type=type(exc).__name__,
+        )
+
+    return _to_plan_decision_response(task.id, updated_approval)

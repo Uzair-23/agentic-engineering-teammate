@@ -3,13 +3,13 @@ from __future__ import annotations
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 from uuid import UUID
 
 import structlog
-from app.models import GitHubInstallation, Repository, Task, TaskRun, TaskStatus
+from app.models import Approval, GitHubInstallation, Repository, Task, TaskRun, TaskStatus
 from checkout.service import CheckoutGitHubClient, CheckoutReport, checkout_repository, cleanup
 from github_client import GitHubClient, GitHubClientConfig
 from redis.asyncio import Redis
@@ -17,20 +17,42 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from core.config import ConfigurationError, WorkerSettings, load_worker_settings
-from graphs.investigation import run_stage_b_investigation_pipeline
-from llm import BudgetExceededError, LLMRouter, RedisDailyQuotaStore, create_router
+from graphs.investigation import (
+    resume_plan_approval_pipeline,
+    run_stage_b_investigation_pipeline,
+)
+from llm import (
+    BudgetExceededError,
+    LLMRouter,
+    RateLimitExceededError,
+    RedisDailyQuotaStore,
+    create_router,
+)
 from worker.audit import AuditRecorder
 
 _LOGGER = structlog.get_logger("agent_worker.worker.runner")
 
 _TERMINAL_STATUSES = frozenset({TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED})
-_INVESTIGATION_DONE_STAGES = frozenset({"investigation_complete", "needs_clarification"})
+_INVESTIGATION_DONE_STAGES = frozenset(
+    {
+        "investigation_complete",
+        "plan_validated",
+        "await_plan_approval",
+        "planning_approved",
+        "needs_clarification",
+    }
+)
 _LOCK_TTL_SECONDS = 3600
 
 
 def derive_celery_task_id(run_id: UUID | str) -> str:
     """Deterministically derive the Celery task ID from a TaskRun ID."""
     return f"run:{run_id}"
+
+
+def derive_resume_celery_task_id(approval_id: UUID | str) -> str:
+    """Deterministically derive the Celery task ID for an approval resume."""
+    return f"resume:{approval_id}"
 
 
 def cancel_flag_key(task_id: UUID | str) -> str:
@@ -63,9 +85,17 @@ class WorkerStageError(RuntimeError):
 
 @dataclass(frozen=True)
 class PipelineResult:
-    """Outcome emitted by the worker investigation pipeline."""
+    """Outcome emitted by the worker investigation/planning pipeline."""
 
-    current_stage: Literal["investigation_complete", "needs_clarification"]
+    current_stage: Literal[
+        "investigation_complete",
+        "plan_validated",
+        "await_plan_approval",
+        "planning_approved",
+        "needs_clarification",
+    ]
+    task_status: TaskStatus = TaskStatus.ANALYZING
+    failure_reason: str | None = None
     details: dict[str, Any] = field(default_factory=dict)
 
 
@@ -192,6 +222,7 @@ async def run_investigation_async(
     pipeline_fn: PipelineFn = run_stage_b_investigation_pipeline,
     router: LLMRouter | None = None,
     checkpointer: Any = None,
+    stop_after_investigation: bool = False,
 ) -> str:
     """Execute one idempotent investigation run with audit logging and workspace cleanup."""
     resolved_settings = settings if settings is not None else load_worker_settings()
@@ -255,6 +286,7 @@ async def run_investigation_async(
             if (
                 run.status in _TERMINAL_STATUSES
                 or task.status in _TERMINAL_STATUSES
+                or task.status in {TaskStatus.AWAITING_PLAN_APPROVAL, TaskStatus.PLANNING_APPROVED}
                 or task.current_stage in _INVESTIGATION_DONE_STAGES
             ):
                 _LOGGER.info(
@@ -433,7 +465,11 @@ async def run_investigation_async(
             ctx.current_stage = "analyzing"
             result = await pipeline_fn(ctx)
         else:
-            result = await run_stage_b_investigation_pipeline(ctx, checkpointer=checkpointer)
+            result = await run_stage_b_investigation_pipeline(
+                ctx,
+                checkpointer=checkpointer,
+                stop_after_investigation=stop_after_investigation,
+            )
         await _check_cancelled(result.current_stage)
 
         async with resolved_session_factory() as session:
@@ -441,9 +477,13 @@ async def run_investigation_async(
             run = (
                 await session.execute(select(TaskRun).where(TaskRun.id == run_uuid))
             ).scalar_one()
-            task.status = TaskStatus.ANALYZING
+            task.status = result.task_status
             task.current_stage = result.current_stage
-            run.status = TaskStatus.ANALYZING
+            if result.failure_reason is not None:
+                task.failure_reason = result.failure_reason
+            run.status = result.task_status
+            if result.task_status in _TERMINAL_STATUSES and run.completed_at is None:
+                run.completed_at = datetime.now(UTC)
             await session.commit()
 
         await audit.record_node_transition(
@@ -451,7 +491,7 @@ async def run_investigation_async(
             node="finalize",
             from_stage=current_stage,
             to_stage=result.current_stage,
-            status=TaskStatus.ANALYZING.value,
+            status=result.task_status.value,
         )
         return result.current_stage
 
@@ -468,6 +508,8 @@ async def run_investigation_async(
     except Exception as exc:
         if isinstance(exc, BudgetExceededError):
             failure_reason = "BUDGET_EXHAUSTED"
+        elif isinstance(exc, RateLimitExceededError):
+            failure_reason = f"RATE_LIMIT_{exc.limit_kind.upper()}"
         else:
             failure_reason = getattr(exc, "failure_reason", None) or (
                 "configuration_error" if isinstance(exc, ConfigurationError) else type(exc).__name__
@@ -498,16 +540,21 @@ async def run_investigation_async(
                 run.completed_at = datetime.now(UTC)
             await session.commit()
 
+        failed_payload: dict[str, Any] = {
+            "task_id": str(task_uuid),
+            "run_id": str(run_uuid),
+            "stage": failed_stage,
+            "failure_reason": failure_reason,
+        }
+        if isinstance(exc, RateLimitExceededError):
+            failed_payload["limit_kind"] = exc.limit_kind
+            if exc.wait_seconds is not None:
+                failed_payload["wait_seconds"] = exc.wait_seconds
         await audit.record_event(
             run_uuid,
             agent="worker",
             event_type="run_failed",
-            payload={
-                "task_id": str(task_uuid),
-                "run_id": str(run_uuid),
-                "stage": failed_stage,
-                "failure_reason": failure_reason,
-            },
+            payload=failed_payload,
         )
         return "failed"
 
@@ -554,5 +601,447 @@ async def run_investigation_async(
             await resolved_github.aclose()
         if owns_redis:
             await resolved_redis.aclose()
+        if owns_engine and engine is not None:
+            await engine.dispose()
+
+
+async def run_resume_async(
+    run_id: str,
+    approval_id: str,
+    *,
+    settings: WorkerSettings | None = None,
+    session_factory: async_sessionmaker[AsyncSession] | None = None,
+    redis_client: Redis | None = None,
+    github_client: CheckoutGitHubClient | None = None,
+    checkout_fn: CheckoutFn = checkout_repository,
+    cleanup_fn: CleanupFn = cleanup,
+    router: LLMRouter | None = None,
+    checkpointer: Any = None,
+) -> str:
+    """Resume a paused run using the persisted Approval row as source of truth."""
+    resolved_settings = settings if settings is not None else load_worker_settings()
+    run_uuid = UUID(run_id)
+    approval_uuid = UUID(approval_id)
+
+    owns_engine = session_factory is None
+    if session_factory is None:
+        engine = create_async_engine(resolved_settings.require_database_url(), pool_pre_ping=True)
+        resolved_session_factory = async_sessionmaker(
+            bind=engine,
+            class_=AsyncSession,
+            expire_on_commit=False,
+            autoflush=False,
+        )
+    else:
+        engine = None
+        resolved_session_factory = session_factory
+
+    owns_redis = redis_client is None
+    if redis_client is None:
+        resolved_redis: Redis = Redis.from_url(
+            resolved_settings.resolved_broker_url(),
+            socket_connect_timeout=2.0,
+            socket_timeout=2.0,
+        )
+    else:
+        resolved_redis = redis_client
+
+    owns_github = False
+    resolved_github: CheckoutGitHubClient | None = github_client
+    lock_key = run_lock_key(run_uuid)
+    lock_acquired = False
+    run_dir: Path | None = None
+    audit = AuditRecorder(resolved_session_factory)
+    task_uuid: UUID | None = None
+    ctx: WorkerExecutionContext | None = None
+    current_stage = "await_plan_approval"
+
+    try:
+        lock_acquired = bool(await resolved_redis.set(lock_key, "1", nx=True, ex=_LOCK_TTL_SECONDS))
+        if not lock_acquired:
+            _LOGGER.info("resume_duplicate_locked", run_id=str(run_uuid), approval_id=approval_id)
+            return "skipped_locked"
+
+        async with resolved_session_factory() as session:
+            approval = (
+                await session.execute(select(Approval).where(Approval.id == approval_uuid))
+            ).scalar_one_or_none()
+            run = (
+                await session.execute(select(TaskRun).where(TaskRun.id == run_uuid))
+            ).scalar_one_or_none()
+            if approval is None or run is None or approval.run_id != run.id:
+                raise WorkerStageError(
+                    f"Approval {approval_uuid} or TaskRun {run_uuid} not found",
+                    failure_reason="approval_not_found",
+                    stage="await_plan_approval",
+                )
+            task = (
+                await session.execute(select(Task).where(Task.id == run.task_id))
+            ).scalar_one_or_none()
+            if task is None:
+                raise WorkerStageError(
+                    f"Task {run.task_id} not found",
+                    failure_reason="task_not_found",
+                    stage="await_plan_approval",
+                )
+            task_uuid = task.id
+
+            if approval.applied_at is not None or task.status in _TERMINAL_STATUSES:
+                _LOGGER.info(
+                    "resume_idempotent_skip",
+                    task_id=str(task.id),
+                    run_id=str(run.id),
+                    approval_id=str(approval.id),
+                    task_status=task.status.value,
+                )
+                return "skipped_idempotent"
+
+            if approval.decision is None:
+                _LOGGER.info(
+                    "resume_pending_decision_skip",
+                    task_id=str(task.id),
+                    run_id=str(run.id),
+                    approval_id=str(approval.id),
+                )
+                return "skipped_pending"
+
+            repo_row = (
+                await session.execute(
+                    select(Repository, GitHubInstallation)
+                    .join(
+                        GitHubInstallation,
+                        Repository.installation_id == GitHubInstallation.id,
+                    )
+                    .where(Repository.id == task.repository_id)
+                )
+            ).first()
+            if repo_row is None:
+                raise WorkerStageError(
+                    f"Repository {task.repository_id} or installation missing",
+                    failure_reason="repository_not_found",
+                    stage="await_plan_approval",
+                )
+            repository, installation = repo_row[0], repo_row[1]
+
+        if await _is_cancelled(
+            task_uuid,
+            redis_client=resolved_redis,
+            session_factory=resolved_session_factory,
+        ):
+            raise TaskCancelledError(task_uuid, "await_plan_approval")
+
+        async def _check_cancelled(stage_name: str) -> None:
+            if await _is_cancelled(
+                task_uuid,
+                redis_client=resolved_redis,
+                session_factory=resolved_session_factory,
+            ):
+                raise TaskCancelledError(task_uuid, stage_name)
+
+        checkout_report_holder: list[CheckoutReport | None] = [None]
+
+        async def _ensure_checkout() -> CheckoutReport:
+            nonlocal owns_github, resolved_github, run_dir
+            existing = checkout_report_holder[0]
+            if existing is not None and Path(existing.workspace_path).is_dir():
+                return existing
+
+            await _check_cancelled("checkout")
+            if resolved_github is None:
+                resolved_github = _build_github_client(resolved_settings)
+                owns_github = True
+
+            candidate_run_dir = resolved_settings.CHECKOUT_WORKSPACE_ROOT / str(run_uuid)
+            if candidate_run_dir.exists() or candidate_dir_is_link(candidate_run_dir):
+                cleanup_fn(
+                    candidate_run_dir,
+                    workspace_root=resolved_settings.CHECKOUT_WORKSPACE_ROOT,
+                )
+            run_dir = candidate_run_dir
+            report = await checkout_fn(
+                resolved_github,
+                installation_id=installation.installation_id,
+                owner=repository.owner,
+                name=repository.name,
+                workspace_root=resolved_settings.CHECKOUT_WORKSPACE_ROOT,
+                repo_max_size_mb=resolved_settings.REPO_MAX_SIZE_MB,
+                repo_max_file_count=resolved_settings.REPO_MAX_FILE_COUNT,
+                timeout_seconds=resolved_settings.CHECKOUT_TIMEOUT_SECONDS,
+                unique_id=str(run_uuid),
+            )
+            run_dir = Path(report.workspace_path).parent
+            checkout_report_holder[0] = report
+            if ctx is not None:
+                ctx.checkout_report = report
+            return report
+
+        if router is not None:
+            resolved_router = router
+        else:
+
+            async def _on_llm(payload: dict[str, Any]) -> None:
+                await audit.record_llm_call(run_uuid, payload)
+
+            async def _on_wait(payload: dict[str, Any]) -> None:
+                await audit.record_rate_limit_wait(run_uuid, payload)
+
+            resolved_router = create_router(
+                resolved_settings,
+                daily_quota_store=RedisDailyQuotaStore(resolved_redis),
+                on_llm_call=_on_llm,
+                on_rate_limit_wait=_on_wait,
+            )
+
+        ctx = WorkerExecutionContext(
+            settings=resolved_settings,
+            task_id=task_uuid,
+            run_id=run_uuid,
+            repository=repository,
+            installation=installation,
+            session_factory=resolved_session_factory,
+            redis_client=resolved_redis,
+            audit=audit,
+            router=resolved_router,
+            check_cancelled=_check_cancelled,
+            ensure_checkout=_ensure_checkout,
+            current_stage=current_stage,
+        )
+        result = await resume_plan_approval_pipeline(
+            ctx,
+            approval_id=approval_uuid,
+            checkpointer=checkpointer,
+        )
+        return result.current_stage
+
+    except TaskCancelledError as exc:
+        if task_uuid is not None:
+            await _mark_cancelled(
+                task_uuid,
+                run_uuid,
+                session_factory=resolved_session_factory,
+                audit=audit,
+                stage=exc.stage,
+            )
+        return "cancelled"
+
+    except Exception as exc:
+        if isinstance(exc, BudgetExceededError):
+            failure_reason = "BUDGET_EXHAUSTED"
+        elif isinstance(exc, RateLimitExceededError):
+            failure_reason = f"RATE_LIMIT_{exc.limit_kind.upper()}"
+        else:
+            failure_reason = getattr(exc, "failure_reason", None) or (
+                "configuration_error" if isinstance(exc, ConfigurationError) else type(exc).__name__
+            )
+        failed_stage = getattr(exc, "stage", None) or (
+            ctx.current_stage if ctx is not None else current_stage
+        )
+        _LOGGER.warning(
+            "resume_run_failed",
+            run_id=str(run_uuid),
+            approval_id=approval_id,
+            stage=failed_stage,
+            failure_reason=failure_reason,
+        )
+        if task_uuid is not None:
+            async with resolved_session_factory() as session:
+                task = (
+                    await session.execute(select(Task).where(Task.id == task_uuid))
+                ).scalar_one_or_none()
+                run = (
+                    await session.execute(select(TaskRun).where(TaskRun.id == run_uuid))
+                ).scalar_one_or_none()
+                if task is not None and task.status not in _TERMINAL_STATUSES:
+                    task.status = TaskStatus.FAILED
+                    task.failure_reason = failure_reason
+                    task.current_stage = failed_stage
+                if run is not None and run.status not in _TERMINAL_STATUSES:
+                    run.status = TaskStatus.FAILED
+                    run.completed_at = datetime.now(UTC)
+                await session.commit()
+            await audit.record_event(
+                run_uuid,
+                agent="worker",
+                event_type="run_failed",
+                payload={
+                    "task_id": str(task_uuid),
+                    "run_id": str(run_uuid),
+                    "stage": failed_stage,
+                    "failure_reason": failure_reason,
+                },
+            )
+        return "failed"
+
+    finally:
+        candidate_dir = (
+            run_dir
+            if run_dir is not None
+            else (resolved_settings.CHECKOUT_WORKSPACE_ROOT / str(run_uuid))
+        )
+        if candidate_dir.exists() or candidate_dir.is_symlink():
+            try:
+                cleanup_fn(
+                    candidate_dir,
+                    workspace_root=resolved_settings.CHECKOUT_WORKSPACE_ROOT,
+                )
+            except Exception as exc:
+                _LOGGER.warning(
+                    "workspace_cleanup_failed",
+                    run_id=str(run_uuid),
+                    error_type=type(exc).__name__,
+                )
+        if lock_acquired:
+            try:
+                await resolved_redis.delete(lock_key)
+            except Exception:
+                _LOGGER.warning("run_lock_release_failed", run_id=str(run_uuid))
+        if owns_github and isinstance(resolved_github, GitHubClient):
+            await resolved_github.aclose()
+        if owns_redis:
+            await resolved_redis.aclose()
+        if owns_engine and engine is not None:
+            await engine.dispose()
+
+
+def candidate_dir_is_link(path: Path) -> bool:
+    return path.is_symlink()
+
+
+def _default_enqueue_resume(run_id: str, approval_id: str) -> None:
+    from worker.celery_app import celery_app
+
+    celery_app.send_task(
+        "agent_worker.resume_run",
+        args=[run_id, approval_id],
+        task_id=derive_resume_celery_task_id(approval_id),
+        retry=False,
+    )
+
+
+async def sweep_approvals_async(
+    *,
+    settings: WorkerSettings | None = None,
+    session_factory: async_sessionmaker[AsyncSession] | None = None,
+    enqueue_resume_fn: Callable[[str, str], None] = _default_enqueue_resume,
+    now_fn: Callable[[], datetime] | None = None,
+) -> dict[str, int]:
+    """Expire overdue pending approvals and re-enqueue unapplied decisions safely."""
+    from app.models import AgentEvent
+
+    resolved_settings = settings if settings is not None else load_worker_settings()
+    owns_engine = session_factory is None
+    if session_factory is None:
+        engine = create_async_engine(resolved_settings.require_database_url(), pool_pre_ping=True)
+        resolved_session_factory = async_sessionmaker(
+            bind=engine,
+            class_=AsyncSession,
+            expire_on_commit=False,
+            autoflush=False,
+        )
+    else:
+        engine = None
+        resolved_session_factory = session_factory
+
+    expired_count = 0
+    reenqueued_count = 0
+    now = now_fn() if now_fn is not None else datetime.now(UTC)
+    retry_cutoff = now - timedelta(seconds=30)
+
+    try:
+        # (a) Expire pending approvals past expires_at using FOR UPDATE SKIP LOCKED.
+        async with resolved_session_factory() as session:
+            expired_rows = (
+                (
+                    await session.execute(
+                        select(Approval)
+                        .where(
+                            Approval.decision.is_(None),
+                            Approval.status == "pending",
+                            Approval.expires_at.is_not(None),
+                            Approval.expires_at <= now,
+                        )
+                        .with_for_update(of=Approval, skip_locked=True)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for approval in expired_rows:
+                approval.status = "expired"
+                approval.applied_at = now
+                run = (
+                    await session.execute(select(TaskRun).where(TaskRun.id == approval.run_id))
+                ).scalar_one_or_none()
+                if run is not None:
+                    task = (
+                        await session.execute(select(Task).where(Task.id == run.task_id))
+                    ).scalar_one_or_none()
+                    if task is not None and task.status == TaskStatus.AWAITING_PLAN_APPROVAL:
+                        task.status = TaskStatus.CANCELLED
+                        task.failure_reason = "APPROVAL_EXPIRED"
+                        task.current_stage = "await_plan_approval"
+                    if run.status == TaskStatus.AWAITING_PLAN_APPROVAL:
+                        run.status = TaskStatus.CANCELLED
+                        if run.completed_at is None:
+                            run.completed_at = now
+                session.add(
+                    AgentEvent(
+                        run_id=approval.run_id,
+                        agent="sweeper",
+                        event_type="approval_expired",
+                        payload={
+                            "approval_id": str(approval.id),
+                            "plan_artifact_id": (
+                                str(approval.plan_artifact_id)
+                                if approval.plan_artifact_id
+                                else None
+                            ),
+                            "plan_version": approval.plan_version,
+                            "plan_hash": approval.plan_hash,
+                            "expires_at": (
+                                approval.expires_at.isoformat() if approval.expires_at else None
+                            ),
+                        },
+                    )
+                )
+                expired_count += 1
+            await session.commit()
+
+        # (b) Re-enqueue decided approvals that still have applied_at IS NULL after 30s.
+        to_enqueue: list[tuple[str, str]] = []
+        async with resolved_session_factory() as session:
+            unapplied_rows = (
+                (
+                    await session.execute(
+                        select(Approval)
+                        .where(
+                            Approval.decision.is_not(None),
+                            Approval.applied_at.is_(None),
+                            Approval.decided_at.is_not(None),
+                            Approval.decided_at <= retry_cutoff,
+                        )
+                        .with_for_update(of=Approval, skip_locked=True)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for approval in unapplied_rows:
+                to_enqueue.append((str(approval.run_id), str(approval.id)))
+
+        for run_id_str, approval_id_str in to_enqueue:
+            try:
+                enqueue_resume_fn(run_id_str, approval_id_str)
+                reenqueued_count += 1
+            except Exception as exc:
+                _LOGGER.warning(
+                    "sweep_reenqueue_failed",
+                    run_id=run_id_str,
+                    approval_id=approval_id_str,
+                    error_type=type(exc).__name__,
+                )
+
+        return {"expired": expired_count, "reenqueued": reenqueued_count}
+    finally:
         if owns_engine and engine is not None:
             await engine.dispose()

@@ -5,29 +5,35 @@ import re
 import time
 import uuid
 from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID
 
-from app.models import Artifact, TaskStatus
+from app.models import AgentEvent, Approval, Artifact, Task, TaskRun, TaskStatus
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
+from langgraph.types import Command, interrupt
 from shared_schemas import (
     CodeEvidence,
+    ImplementationPlan,
     InvestigationFact,
     InvestigationHypothesis,
     InvestigationReport,
     InvestigationRunMetadata,
+    PlanArtifactMetadata,
     RelevantFile,
+    compute_plan_hash,
 )
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from llm.base import LLMRequest
 from llm.errors import BudgetExceededError
+from policies.plan_validation import validate_plan_against_repo
 from prompts.investigation import (
     PROMPT_VERSION,
     IssueUnderstandingOutput,
@@ -36,6 +42,7 @@ from prompts.investigation import (
     build_understand_issue_prompts,
     estimate_chars_tokens,
 )
+from prompts.planning import build_trimmed_create_plan_prompts
 from state.investigation import InvestigationState
 from tools import (
     FindSymbolsInput,
@@ -247,8 +254,9 @@ def build_investigation_graph(
     checkpointer: BaseCheckpointSaver[Any] | None = None,
     tool_cache: RepositoryToolCache | None = None,
     on_before_node: Callable[[str], Awaitable[None]] | None = None,
+    stop_after_investigation: bool = False,
 ) -> CompiledStateGraph[InvestigationState, Any, Any, Any]:
-    """Compile the Phase 3 LangGraph investigation workflow with durable checkpoints."""
+    """Compile the Phase 3/4 LangGraph investigation and planning workflow."""
     cache = tool_cache if tool_cache is not None else RepositoryToolCache()
 
     async def _enter_node(node_name: str, state: InvestigationState) -> None:
@@ -1041,6 +1049,393 @@ def build_investigation_graph(
             "current_stage": stage_name,
         }
 
+    async def create_plan_node(state: InvestigationState) -> dict[str, Any]:
+        blocking_errors = list(state.get("plan_blocking_errors") or [])
+        is_repair = bool(blocking_errors)
+        node_name = "repair_plan" if is_repair else "create_plan"
+        await _enter_node(node_name, state)
+
+        understanding = IssueUnderstandingOutput.model_validate(
+            await _load_artifact(ctx.session_factory, str(state["issue_understanding_artifact_id"]))
+        )
+        report = InvestigationReport.model_validate(
+            await _load_artifact(ctx.session_factory, str(state["final_report_artifact_id"]))
+        )
+        recon_data = await _load_artifact(
+            ctx.session_factory,
+            str(state["repo_recon_artifact_id"]),
+        )
+        test_framework = str((recon_data.get("metadata") or {}).get("test_framework") or "unknown")
+
+        previous_plan: ImplementationPlan | None = None
+        if is_repair and state.get("plan_draft_artifact_id"):
+            previous_plan = ImplementationPlan.model_validate(
+                await _load_artifact(ctx.session_factory, str(state["plan_draft_artifact_id"]))
+            )
+        elif state.get("previous_plan_artifact_id"):
+            prev_payload = await _load_artifact(
+                ctx.session_factory,
+                str(state["previous_plan_artifact_id"]),
+            )
+            previous_plan = ImplementationPlan.model_validate(
+                prev_payload.get("plan", prev_payload)
+            )
+
+        max_out = ctx.settings.LLM_PRIMARY_MAX_COMPLETION_TOKENS
+        sys_msg, usr_msg = build_trimmed_create_plan_prompts(
+            understanding=understanding,
+            report=report,
+            test_framework=test_framework,
+            max_steps=ctx.settings.PLAN_MAX_STEPS,
+            max_files=ctx.settings.PLAN_MAX_FILES,
+            max_request_tokens=ctx.settings.LLM_MAX_REQUEST_TOKENS,
+            max_completion_tokens=max_out,
+            previous_plan=previous_plan,
+            blocking_errors=blocking_errors or None,
+            reviewer_feedback=state.get("reviewer_feedback"),
+        )
+
+        try:
+            response = await ctx.router.generate(
+                LLMRequest(
+                    task_id=str(ctx.task_id),
+                    run_id=str(ctx.run_id),
+                    node=node_name,
+                    system_message=sys_msg,
+                    user_message=usr_msg,
+                    response_schema=ImplementationPlan,
+                    max_output_tokens=max_out,
+                    temperature=0.0,
+                    reasoning_effort="medium",
+                )
+            )
+        except BudgetExceededError as exc:
+            raise _budget_exhausted_error(node_name) from exc
+
+        assert isinstance(response.parsed, ImplementationPlan)
+        plan = response.parsed
+        plan_hash = compute_plan_hash(plan)
+        plan_version = int(state.get("plan_version") or 1)
+        revision_round = int(state.get("revision_round") or 0)
+        repair_attempts = int(state.get("plan_repair_attempts") or 0) + (1 if is_repair else 0)
+
+        draft_art_id = await _save_artifact(
+            ctx.session_factory,
+            run_id=ctx.run_id,
+            artifact_type="implementation_plan_draft",
+            name="plan_draft",
+            metadata=plan.model_dump(mode="json"),
+        )
+        await ctx.audit.record_event(
+            ctx.run_id,
+            agent="planner",
+            event_type="plan_generated",
+            payload={
+                "plan_version": plan_version,
+                "content_hash": plan_hash,
+                "steps_count": len(plan.steps),
+                "files_count": len(plan.files_to_change),
+                "is_repair": is_repair,
+                "revision_round": revision_round,
+            },
+        )
+        return {
+            "plan_draft_artifact_id": str(draft_art_id),
+            "plan_version": plan_version,
+            "plan_hash": plan_hash,
+            "plan_repair_attempts": repair_attempts,
+            "llm_calls": int(state.get("llm_calls", 0)) + 1,
+            "tokens_used": int(state.get("tokens_used", 0)) + response.usage.total_tokens,
+            "current_stage": node_name,
+        }
+
+    async def validate_plan_node(state: InvestigationState) -> dict[str, Any]:
+        await _enter_node("validate_plan", state)
+        repo_path = state.get("repo_path")
+        if not repo_path or not Path(repo_path).is_dir():
+            checkout_report = await ctx.ensure_checkout()
+            repo_path = checkout_report.workspace_path
+        repo_root = Path(repo_path)
+
+        draft_plan = ImplementationPlan.model_validate(
+            await _load_artifact(ctx.session_factory, str(state["plan_draft_artifact_id"]))
+        )
+        report = InvestigationReport.model_validate(
+            await _load_artifact(ctx.session_factory, str(state["final_report_artifact_id"]))
+        )
+        relevant_files = [rf.path for rf in report.relevant_files]
+        repair_attempts = int(state.get("plan_repair_attempts") or 0)
+
+        validation = validate_plan_against_repo(
+            draft_plan,
+            repo_root=repo_root,
+            relevant_files=relevant_files,
+            max_steps=ctx.settings.PLAN_MAX_STEPS,
+            max_files=ctx.settings.PLAN_MAX_FILES,
+            repair_attempts=repair_attempts,
+        )
+
+        plan_version = int(state.get("plan_version") or 1)
+        plan_hash = str(state.get("plan_hash") or compute_plan_hash(draft_plan))
+        revision_round = int(state.get("revision_round") or 0)
+        will_repair = (not validation.valid) and (repair_attempts == 0)
+
+        if will_repair:
+            await ctx.audit.record_event(
+                ctx.run_id,
+                agent="planner",
+                event_type="plan_validated",
+                payload={
+                    "plan_version": plan_version,
+                    "content_hash": plan_hash,
+                    "valid": False,
+                    "blocking_errors": validation.blocking_errors,
+                    "warnings": validation.warnings,
+                    "repair_attempts": repair_attempts,
+                    "will_repair": True,
+                },
+            )
+            return {
+                "plan_valid": False,
+                "plan_blocking_errors": validation.blocking_errors,
+                "current_stage": "validate_plan",
+            }
+
+        artifact_payload = PlanArtifactMetadata(
+            version=plan_version,
+            plan=draft_plan,
+            content_hash=plan_hash,
+            validation=validation,
+            commit_sha=state.get("commit_sha"),
+            revision_round=revision_round,
+        ).model_dump(mode="json")
+        art_id = await _save_artifact(
+            ctx.session_factory,
+            run_id=ctx.run_id,
+            artifact_type="implementation_plan",
+            name=f"implementation_plan_v{plan_version}",
+            metadata=artifact_payload,
+        )
+        await ctx.audit.record_event(
+            ctx.run_id,
+            agent="planner",
+            event_type="plan_validated",
+            payload={
+                "artifact_id": str(art_id),
+                "plan_version": plan_version,
+                "content_hash": plan_hash,
+                "valid": validation.valid,
+                "blocking_errors": validation.blocking_errors,
+                "warnings": validation.warnings,
+                "repair_attempts": repair_attempts,
+                "will_repair": False,
+            },
+        )
+        return {
+            "plan_artifact_id": str(art_id),
+            "plan_version": plan_version,
+            "plan_hash": plan_hash,
+            "plan_valid": validation.valid,
+            "plan_blocking_errors": validation.blocking_errors,
+            "repo_path": repo_path,
+            "current_stage": "plan_validated" if validation.valid else "plan_invalid",
+        }
+
+    async def await_plan_approval_node(state: InvestigationState) -> dict[str, Any]:
+        await _enter_node("await_plan_approval", state)
+        plan_artifact_id = UUID(str(state["plan_artifact_id"]))
+        plan_version = int(state.get("plan_version") or 1)
+        plan_hash = str(state["plan_hash"])
+
+        async with ctx.session_factory() as session:
+            approval = (
+                await session.execute(
+                    select(Approval)
+                    .where(
+                        Approval.run_id == ctx.run_id,
+                        Approval.approval_type == "plan_approval",
+                        Approval.plan_artifact_id == plan_artifact_id,
+                    )
+                    .order_by(Approval.created_at.desc(), Approval.id.desc())
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+
+            if approval is None:
+                now = datetime.now(UTC)
+                expires_at = now + timedelta(minutes=ctx.settings.APPROVAL_TIMEOUT_MINUTES)
+                approval = Approval(
+                    id=uuid.uuid4(),
+                    run_id=ctx.run_id,
+                    approval_type="plan_approval",
+                    status="pending",
+                    plan_artifact_id=plan_artifact_id,
+                    plan_version=plan_version,
+                    plan_hash=plan_hash,
+                    expires_at=expires_at,
+                )
+                session.add(approval)
+
+                task = (
+                    await session.execute(select(Task).where(Task.id == ctx.task_id))
+                ).scalar_one_or_none()
+                run = (
+                    await session.execute(select(TaskRun).where(TaskRun.id == ctx.run_id))
+                ).scalar_one_or_none()
+                if task is not None:
+                    task.status = TaskStatus.AWAITING_PLAN_APPROVAL
+                    task.current_stage = "await_plan_approval"
+                if run is not None:
+                    run.status = TaskStatus.AWAITING_PLAN_APPROVAL
+
+                session.add(
+                    AgentEvent(
+                        run_id=ctx.run_id,
+                        agent="planner",
+                        event_type="approval_requested",
+                        payload={
+                            "approval_id": str(approval.id),
+                            "plan_artifact_id": str(plan_artifact_id),
+                            "plan_version": plan_version,
+                            "plan_hash": plan_hash,
+                            "expires_at": expires_at.isoformat(),
+                        },
+                    )
+                )
+                await session.commit()
+
+            approval_id = approval.id
+
+        _ = interrupt(
+            {
+                "approval_id": str(approval_id),
+                "plan_artifact_id": str(plan_artifact_id),
+                "plan_version": plan_version,
+                "plan_hash": plan_hash,
+            }
+        )
+
+        # Resumed: read Approval row from PostgreSQL as the single source of truth.
+        async with ctx.session_factory() as session:
+            fresh_approval = (
+                await session.execute(
+                    select(Approval)
+                    .where(Approval.id == approval_id)
+                    .execution_options(populate_existing=True)
+                )
+            ).scalar_one_or_none()
+            if fresh_approval is None or fresh_approval.decision is None:
+                raise RuntimeError(
+                    f"Approval {approval_id} has no recorded decision on checkpoint resume"
+                )
+
+            task = (await session.execute(select(Task).where(Task.id == ctx.task_id))).scalar_one()
+            run = (
+                await session.execute(select(TaskRun).where(TaskRun.id == ctx.run_id))
+            ).scalar_one()
+            now = datetime.now(UTC)
+
+            if fresh_approval.decision == "approved":
+                task.status = TaskStatus.PLANNING_APPROVED
+                task.current_stage = "planning_approved"
+                run.status = TaskStatus.PLANNING_APPROVED
+                if fresh_approval.applied_at is None:
+                    fresh_approval.applied_at = now
+                session.add(
+                    AgentEvent(
+                        run_id=ctx.run_id,
+                        agent="planner",
+                        event_type="plan_approved",
+                        payload={
+                            "approval_id": str(fresh_approval.id),
+                            "plan_artifact_id": str(plan_artifact_id),
+                            "plan_version": plan_version,
+                            "plan_hash": plan_hash,
+                            "decided_by": (
+                                str(fresh_approval.decided_by)
+                                if fresh_approval.decided_by
+                                else None
+                            ),
+                        },
+                    )
+                )
+                await session.commit()
+                return {
+                    "approval_id": str(fresh_approval.id),
+                    "approval_decision": "approved",
+                    "current_stage": "planning_approved",
+                }
+
+            if fresh_approval.decision == "rejected":
+                task.status = TaskStatus.CANCELLED
+                task.failure_reason = "PLAN_REJECTED"
+                task.current_stage = "await_plan_approval"
+                run.status = TaskStatus.CANCELLED
+                if run.completed_at is None:
+                    run.completed_at = now
+                if fresh_approval.applied_at is None:
+                    fresh_approval.applied_at = now
+                session.add(
+                    AgentEvent(
+                        run_id=ctx.run_id,
+                        agent="planner",
+                        event_type="plan_rejected",
+                        payload={
+                            "approval_id": str(fresh_approval.id),
+                            "plan_artifact_id": str(plan_artifact_id),
+                            "plan_version": plan_version,
+                            "plan_hash": plan_hash,
+                            "comment": fresh_approval.comment,
+                        },
+                    )
+                )
+                await session.commit()
+                return {
+                    "approval_id": str(fresh_approval.id),
+                    "approval_decision": "rejected",
+                    "failure_reason": "PLAN_REJECTED",
+                    "current_stage": "await_plan_approval",
+                }
+
+            if fresh_approval.decision == "revision_requested":
+                next_round = int(state.get("revision_round") or 0) + 1
+                next_version = plan_version + 1
+                task.status = TaskStatus.ANALYZING
+                task.current_stage = "planning_revision"
+                run.status = TaskStatus.ANALYZING
+                if fresh_approval.applied_at is None:
+                    fresh_approval.applied_at = now
+                session.add(
+                    AgentEvent(
+                        run_id=ctx.run_id,
+                        agent="planner",
+                        event_type="plan_revision_requested",
+                        payload={
+                            "approval_id": str(fresh_approval.id),
+                            "plan_artifact_id": str(plan_artifact_id),
+                            "plan_version": plan_version,
+                            "next_plan_version": next_version,
+                            "revision_round": next_round,
+                            "comment": fresh_approval.comment,
+                        },
+                    )
+                )
+                await session.commit()
+                return {
+                    "approval_id": str(fresh_approval.id),
+                    "approval_decision": "revision_requested",
+                    "revision_round": next_round,
+                    "plan_version": next_version,
+                    "previous_plan_artifact_id": str(plan_artifact_id),
+                    "reviewer_feedback": fresh_approval.comment,
+                    "plan_blocking_errors": [],
+                    "plan_repair_attempts": 0,
+                    "plan_valid": False,
+                    "current_stage": "planning_revision",
+                }
+
+            raise RuntimeError(f"Unsupported approval decision: {fresh_approval.decision!r}")
+
     def _route_after_understand(
         state: InvestigationState,
     ) -> Literal["finalize", "repository_recon"]:
@@ -1060,6 +1455,29 @@ def build_investigation_graph(
             return "refine"
         return "finalize"
 
+    def _route_after_finalize(
+        state: InvestigationState,
+    ) -> Literal["create_plan", "__end__"]:
+        if state.get("outcome") == "investigated":
+            return "create_plan"
+        return "__end__"
+
+    def _route_after_validate_plan(
+        state: InvestigationState,
+    ) -> Literal["create_plan", "await_plan_approval", "__end__"]:
+        if not state.get("plan_valid") and int(state.get("plan_repair_attempts") or 0) == 0:
+            return "create_plan"
+        if state.get("plan_valid"):
+            return "await_plan_approval"
+        return "__end__"
+
+    def _route_after_approval(
+        state: InvestigationState,
+    ) -> Literal["create_plan", "__end__"]:
+        if state.get("approval_decision") == "revision_requested":
+            return "create_plan"
+        return "__end__"
+
     graph: StateGraph[InvestigationState, Any, Any, Any] = StateGraph(InvestigationState)
     graph.add_node("understand_issue", understand_issue_node)
     graph.add_node("repository_recon", repository_recon_node)
@@ -1069,6 +1487,10 @@ def build_investigation_graph(
     graph.add_node("verify_report", verify_report_node)
     graph.add_node("refine", refine_node)
     graph.add_node("finalize", finalize_node)
+    if not stop_after_investigation:
+        graph.add_node("create_plan", create_plan_node)
+        graph.add_node("validate_plan", validate_plan_node)
+        graph.add_node("await_plan_approval", await_plan_approval_node)
 
     graph.add_edge(START, "understand_issue")
     graph.add_conditional_edges(
@@ -1086,7 +1508,29 @@ def build_investigation_graph(
         {"refine": "refine", "finalize": "finalize"},
     )
     graph.add_edge("refine", "verify_report")
-    graph.add_edge("finalize", END)
+    if stop_after_investigation:
+        graph.add_edge("finalize", END)
+    else:
+        graph.add_conditional_edges(
+            "finalize",
+            _route_after_finalize,
+            {"create_plan": "create_plan", "__end__": END},
+        )
+        graph.add_edge("create_plan", "validate_plan")
+        graph.add_conditional_edges(
+            "validate_plan",
+            _route_after_validate_plan,
+            {
+                "create_plan": "create_plan",
+                "await_plan_approval": "await_plan_approval",
+                "__end__": END,
+            },
+        )
+        graph.add_conditional_edges(
+            "await_plan_approval",
+            _route_after_approval,
+            {"create_plan": "create_plan", "__end__": END},
+        )
 
     return graph.compile(checkpointer=checkpointer)
 
@@ -1105,8 +1549,9 @@ async def run_stage_b_investigation_pipeline(
     ctx: WorkerExecutionContext,
     *,
     checkpointer: BaseCheckpointSaver[Any] | None = None,
+    stop_after_investigation: bool = False,
 ) -> PipelineResult:
-    """Execute or resume the Stage B LangGraph investigation workflow."""
+    """Execute or resume the LangGraph investigation and planning workflow."""
     from worker.runner import PipelineResult, WorkerStageError
 
     snapshot_artifact_id = await _find_issue_snapshot_artifact_id(ctx.session_factory, ctx.run_id)
@@ -1118,7 +1563,11 @@ async def run_stage_b_investigation_pipeline(
         )
 
     async def _invoke_with_checkpointer(saver: BaseCheckpointSaver[Any]) -> PipelineResult:
-        compiled = build_investigation_graph(ctx, checkpointer=saver)
+        compiled = build_investigation_graph(
+            ctx,
+            checkpointer=saver,
+            stop_after_investigation=stop_after_investigation,
+        )
         config: Any = {"configurable": {"thread_id": str(ctx.run_id)}}
         existing_state = await compiled.aget_state(config)
         if existing_state.values and existing_state.next:
@@ -1133,6 +1582,10 @@ async def run_stage_b_investigation_pipeline(
                 "out_of_scope_early": False,
                 "verified_evidence_count": 0,
                 "refine_attempts": 0,
+                "plan_version": 1,
+                "plan_repair_attempts": 0,
+                "revision_round": 0,
+                "plan_blocking_errors": [],
                 "llm_calls": 0,
                 "tokens_used": 0,
                 "current_stage": "analyzing",
@@ -1147,11 +1600,57 @@ async def run_stage_b_investigation_pipeline(
                 failure_reason="unsupported_task",
                 stage="out_of_scope",
             )
-        stage: Literal["investigation_complete", "needs_clarification"] = (
-            "needs_clarification" if outcome == "needs_clarification" else "investigation_complete"
-        )
+        if outcome == "needs_clarification":
+            return PipelineResult(
+                current_stage="needs_clarification",
+                task_status=TaskStatus.ANALYZING,
+                details={
+                    "final_report_artifact_id": final_state.get("final_report_artifact_id"),
+                    "llm_calls": final_state.get("llm_calls", 0),
+                    "tokens_used": final_state.get("tokens_used", 0),
+                    "commit_sha": final_state.get("commit_sha"),
+                },
+            )
+
+        if not stop_after_investigation:
+            post_state = await compiled.aget_state(config)
+            if "__interrupt__" in final_state or bool(post_state.next):
+                return PipelineResult(
+                    current_stage="await_plan_approval",
+                    task_status=TaskStatus.AWAITING_PLAN_APPROVAL,
+                    details={
+                        "final_report_artifact_id": final_state.get("final_report_artifact_id"),
+                        "plan_artifact_id": final_state.get("plan_artifact_id"),
+                        "plan_version": final_state.get("plan_version"),
+                        "plan_hash": final_state.get("plan_hash"),
+                        "llm_calls": final_state.get("llm_calls", 0),
+                        "tokens_used": final_state.get("tokens_used", 0),
+                        "commit_sha": final_state.get("commit_sha"),
+                    },
+                )
+            if not final_state.get("plan_valid"):
+                raise WorkerStageError(
+                    "Implementation plan failed deterministic validation",
+                    failure_reason="PLAN_INVALID",
+                    stage="validate_plan",
+                )
+            return PipelineResult(
+                current_stage="plan_validated",
+                task_status=TaskStatus.ANALYZING,
+                details={
+                    "final_report_artifact_id": final_state.get("final_report_artifact_id"),
+                    "plan_artifact_id": final_state.get("plan_artifact_id"),
+                    "plan_version": final_state.get("plan_version"),
+                    "plan_hash": final_state.get("plan_hash"),
+                    "llm_calls": final_state.get("llm_calls", 0),
+                    "tokens_used": final_state.get("tokens_used", 0),
+                    "commit_sha": final_state.get("commit_sha"),
+                },
+            )
+
         return PipelineResult(
-            current_stage=stage,
+            current_stage="investigation_complete",
+            task_status=TaskStatus.ANALYZING,
             details={
                 "final_report_artifact_id": final_state.get("final_report_artifact_id"),
                 "llm_calls": final_state.get("llm_calls", 0),
@@ -1166,3 +1665,86 @@ async def run_stage_b_investigation_pipeline(
     async with AsyncPostgresSaver.from_conn_string(ctx.settings.postgres_psycopg_dsn()) as pg_saver:
         await pg_saver.setup()
         return await _invoke_with_checkpointer(pg_saver)
+
+
+async def resume_plan_approval_pipeline(
+    ctx: WorkerExecutionContext,
+    *,
+    approval_id: UUID,
+    checkpointer: BaseCheckpointSaver[Any] | None = None,
+) -> PipelineResult:
+    """Resume a checkpointed workflow paused at `await_plan_approval`."""
+    from worker.runner import PipelineResult, WorkerStageError
+
+    async def _resume_with_checkpointer(saver: BaseCheckpointSaver[Any]) -> PipelineResult:
+        compiled = build_investigation_graph(
+            ctx, checkpointer=saver, stop_after_investigation=False
+        )
+        config: Any = {"configurable": {"thread_id": str(ctx.run_id)}}
+        existing_state = await compiled.aget_state(config)
+        if not existing_state.values or not existing_state.next:
+            raise WorkerStageError(
+                "No paused checkpoint found for plan approval resume",
+                failure_reason="checkpoint_not_found",
+                stage="await_plan_approval",
+            )
+
+        final_state = await compiled.ainvoke(
+            Command(resume={"approval_id": str(approval_id)}),
+            config=config,
+        )
+        post_state = await compiled.aget_state(config)
+        if "__interrupt__" in final_state or bool(post_state.next):
+            return PipelineResult(
+                current_stage="await_plan_approval",
+                task_status=TaskStatus.AWAITING_PLAN_APPROVAL,
+                details={
+                    "plan_artifact_id": final_state.get("plan_artifact_id"),
+                    "plan_version": final_state.get("plan_version"),
+                    "plan_hash": final_state.get("plan_hash"),
+                    "revision_round": final_state.get("revision_round"),
+                },
+            )
+
+        if final_state.get("plan_valid") is False:
+            raise WorkerStageError(
+                "Implementation plan failed deterministic validation",
+                failure_reason="PLAN_INVALID",
+                stage="validate_plan",
+            )
+
+        decision = final_state.get("approval_decision")
+        if decision == "approved":
+            return PipelineResult(
+                current_stage="planning_approved",
+                task_status=TaskStatus.PLANNING_APPROVED,
+                details={
+                    "approval_id": str(approval_id),
+                    "plan_artifact_id": final_state.get("plan_artifact_id"),
+                    "plan_version": final_state.get("plan_version"),
+                    "plan_hash": final_state.get("plan_hash"),
+                },
+            )
+        if decision == "rejected":
+            return PipelineResult(
+                current_stage="await_plan_approval",
+                task_status=TaskStatus.CANCELLED,
+                failure_reason="PLAN_REJECTED",
+                details={
+                    "approval_id": str(approval_id),
+                    "plan_artifact_id": final_state.get("plan_artifact_id"),
+                },
+            )
+
+        raise WorkerStageError(
+            f"Unexpected resume state for approval {approval_id}",
+            failure_reason="invalid_resume_state",
+            stage="await_plan_approval",
+        )
+
+    if checkpointer is not None:
+        return await _resume_with_checkpointer(checkpointer)
+
+    async with AsyncPostgresSaver.from_conn_string(ctx.settings.postgres_psycopg_dsn()) as pg_saver:
+        await pg_saver.setup()
+        return await _resume_with_checkpointer(pg_saver)

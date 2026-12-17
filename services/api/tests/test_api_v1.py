@@ -234,6 +234,9 @@ class _FakeEnqueuer:
         self.calls.append((task_id, run_id))
         return derive_celery_task_id(run_id)
 
+    async def enqueue_resume(self, run_id: uuid.UUID, approval_id: uuid.UUID) -> str:
+        return f"resume:{approval_id}:{run_id}"
+
     def close(self) -> None:
         return None
 

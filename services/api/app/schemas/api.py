@@ -5,6 +5,7 @@ from typing import Any, Literal
 from uuid import UUID
 
 from pydantic import AnyHttpUrl, BaseModel, ConfigDict, EmailStr, Field
+from shared_schemas import ImplementationPlan, PlanValidationResult
 
 from app.models.enums import TaskStatus
 
@@ -192,3 +193,74 @@ class EventRead(BaseModel):
     event_type: str
     payload: dict[str, Any]
     created_at: datetime
+
+
+ApiPlanDecision = Literal["approve", "reject", "revise"]
+StoredPlanDecision = Literal["approved", "rejected", "revision_requested"]
+
+
+class PlanApprovalSummary(BaseModel):
+    """Approval state associated with a specific plan artifact version."""
+
+    approval_id: UUID | None = None
+    status: str | None = None
+    decision: StoredPlanDecision | None = None
+    comment: str | None = None
+    decided_by: UUID | None = None
+    decided_at: datetime | None = None
+    expires_at: datetime | None = None
+    applied_at: datetime | None = None
+
+
+class PlanVersionRead(BaseModel):
+    """Serialized implementation plan version with validation and approval metadata."""
+
+    artifact_id: UUID
+    run_id: UUID
+    version: int
+    content_hash: str
+    created_at: datetime
+    commit_sha: str | None = None
+    revision_round: int = 0
+    plan: ImplementationPlan
+    validation: PlanValidationResult
+    warnings: list[str] = Field(default_factory=list)
+    expires_at: datetime | None = None
+    approval: PlanApprovalSummary | None = None
+
+
+class TaskPlanRead(BaseModel):
+    """Latest plan plus chronological history of plan versions and approval decisions."""
+
+    task_id: UUID
+    latest: PlanVersionRead
+    history: list[PlanVersionRead]
+
+
+class PlanDecisionRequest(BaseModel):
+    """Human decision payload submitted for a pending implementation plan."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    decision: ApiPlanDecision
+    plan_version: int = Field(ge=1)
+    plan_hash: str = Field(min_length=1)
+    comment: str | None = None
+
+
+class PlanDecisionResponse(BaseModel):
+    """Stored approval decision returned after atomic recording or identical replay."""
+
+    approval_id: UUID
+    task_id: UUID
+    run_id: UUID
+    plan_artifact_id: UUID | None
+    plan_version: int
+    plan_hash: str
+    status: str
+    decision: StoredPlanDecision
+    comment: str | None = None
+    decided_by: UUID | None = None
+    decided_at: datetime | None = None
+    expires_at: datetime | None = None
+    applied_at: datetime | None = None

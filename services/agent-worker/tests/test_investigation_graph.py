@@ -419,6 +419,7 @@ async def test_investigation_happy_path_and_prompt_injection_delimiters(tmp_path
         cleanup_fn=cleanup,
         router=router,
         checkpointer=saver,
+        stop_after_investigation=True,
     )
 
     assert outcome == "investigation_complete"
@@ -680,7 +681,11 @@ async def test_checkpoint_resume_after_simulated_crash_does_not_repeat_completed
     assert len(provider.requests) == 1
 
     # Resume from durable checkpoint via run_stage_b_investigation_pipeline:
-    result = await run_stage_b_investigation_pipeline(ctx, checkpointer=saver)
+    result = await run_stage_b_investigation_pipeline(
+        ctx,
+        checkpointer=saver,
+        stop_after_investigation=True,
+    )
     assert result.current_stage == "investigation_complete"
     # Call 1 was NOT re-executed; only Call 2 (investigate) ran on resume!
     assert len(provider.requests) == 2

@@ -4,11 +4,11 @@ from typing import TypedDict
 
 
 class InvestigationState(TypedDict, total=False):
-    """Reference-only LangGraph state for Phase 3 issue investigation.
+    """Reference-only LangGraph state for Phase 3 investigation and Phase 4 planning.
 
-    Large payloads (issue snapshots, file inventories, evidence snippets, and draft/final
-    reports) are persisted as PostgreSQL `Artifact` rows; this state stores only artifact
-    UUIDs, commit SHAs, file paths, and scalar counters.
+    Large payloads (issue snapshots, file inventories, evidence snippets, reports, and
+    implementation plans) are persisted as PostgreSQL `Artifact` rows; this state stores
+    only artifact UUIDs, commit SHAs, file paths, hashes, and scalar counters.
     """
 
     task_id: str
@@ -23,6 +23,19 @@ class InvestigationState(TypedDict, total=False):
     evidence_artifact_id: str | None
     draft_report_artifact_id: str | None
     final_report_artifact_id: str | None
+
+    plan_draft_artifact_id: str | None
+    plan_artifact_id: str | None
+    plan_version: int
+    plan_hash: str | None
+    plan_valid: bool
+    plan_blocking_errors: list[str]
+    plan_repair_attempts: int
+    revision_round: int
+    previous_plan_artifact_id: str | None
+    reviewer_feedback: str | None
+    approval_id: str | None
+    approval_decision: str | None
 
     candidate_paths: list[str]
     needs_clarification_early: bool

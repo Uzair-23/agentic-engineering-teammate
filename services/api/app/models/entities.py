@@ -7,8 +7,10 @@ from typing import Any
 from sqlalchemy import (
     BigInteger,
     Boolean,
+    CheckConstraint,
     DateTime,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
@@ -337,6 +339,19 @@ class Approval(TimestampMixin, Base):
     """Human approval gate record (plan approval or final PR authorization)."""
 
     __tablename__ = "approvals"
+    __table_args__ = (
+        CheckConstraint(
+            "decision IS NULL OR decision IN ('approved', 'rejected', 'revision_requested')",
+            name="decision_valid",
+        ),
+        Index(
+            "uq_approvals_pending_run_type",
+            "run_id",
+            "approval_type",
+            unique=True,
+            postgresql_where=text("status = 'pending' AND decision IS NULL"),
+        ),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         PG_UUID(as_uuid=True),
@@ -356,6 +371,16 @@ class Approval(TimestampMixin, Base):
         server_default=text("'pending'"),
         nullable=False,
     )
+    plan_artifact_id: Mapped[uuid.UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("artifacts.id", ondelete="SET NULL"),
+        index=True,
+        nullable=True,
+    )
+    plan_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    plan_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    decision: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    comment: Mapped[str | None] = mapped_column(Text, nullable=True)
     decided_by: Mapped[uuid.UUID | None] = mapped_column(
         PG_UUID(as_uuid=True),
         ForeignKey("users.id", ondelete="SET NULL"),
@@ -365,9 +390,20 @@ class Approval(TimestampMixin, Base):
         DateTime(timezone=True),
         nullable=True,
     )
+    expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        index=True,
+        nullable=True,
+    )
+    applied_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        index=True,
+        nullable=True,
+    )
 
     run: Mapped[TaskRun] = relationship(back_populates="approvals")
     decider: Mapped[User | None] = relationship()
+    plan_artifact: Mapped[Artifact | None] = relationship()
 
 
 class Artifact(CreatedAtMixin, Base):
