@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import ast
+import inspect
 import sys
-from pathlib import Path
 
 import pytest
 
@@ -15,8 +15,8 @@ from policies.command_policy import (
 
 
 def test_command_policy_is_pure_stdlib_only() -> None:
-    policy_path = Path(__file__).resolve().parents[1] / "policies" / "command_policy.py"
-    tree = ast.parse(policy_path.read_text(encoding="utf-8"))
+    source = inspect.getsource(sys.modules[validate_allowed_command.__module__])
+    tree = ast.parse(source)
     imported_roots: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):

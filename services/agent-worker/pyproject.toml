@@ -13,6 +13,7 @@ dependencies = [
     "pydantic>=2.10.0,<3.0.0",
     "pydantic-settings>=2.6.0,<3.0.0",
     "redis>=5.2.0,<6.0.0",
+    "repo-tools",
     "sandbox-worker",
     "shared-schemas",
     "structlog>=24.4.0,<26.0.0",
@@ -32,6 +33,7 @@ package = false
 
 [tool.uv.sources]
 api = { path = "../api", editable = true }
+repo-tools = { path = "../../packages/repo-tools", editable = true }
 sandbox-worker = { path = "../sandbox-worker", editable = true }
 shared-schemas = { path = "../../packages/shared-schemas", editable = true }
 

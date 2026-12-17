@@ -23,6 +23,7 @@ services/agent-worker/tests/
 services/agent-worker/scripts/
 services/sandbox-worker/tests/
 packages/github-client/tests/
+packages/repo-tools/tests/
 packages/shared-schemas/tests/
 
 apps/

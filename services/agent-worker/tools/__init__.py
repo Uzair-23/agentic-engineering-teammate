@@ -1,15 +1,6 @@
-"""Deterministic, bounded, non-executing repository inspection tools."""
+"""Thin re-export of shared `repo_tools` package (zero duplicated logic)."""
 
-from tools.cache import RepositoryToolCache, resolve_commit_sha
-from tools.repo import (
-    find_symbols,
-    find_tests_for_file,
-    get_repository_metadata,
-    list_repository_files,
-    read_file,
-    search_code,
-)
-from tools.schemas import (
+from repo_tools import (
     CodeSearchMatch,
     FindSymbolsInput,
     FindSymbolsOutput,
@@ -18,22 +9,28 @@ from tools.schemas import (
     GetRepositoryMetadataInput,
     ListRepositoryFilesInput,
     ListRepositoryFilesOutput,
+    PathTraversalError,
     ReadFileInput,
     ReadFileOutput,
     RepositoryFileEntry,
     RepositoryMetadataOutput,
+    RepositoryToolCache,
     SearchCodeInput,
     SearchCodeOutput,
+    SensitiveFileAccessError,
     SymbolEntry,
     SymbolKind,
     TestCandidate,
-)
-from tools.security import (
-    PathTraversalError,
-    SensitiveFileAccessError,
     ToolSecurityError,
     ToolTimeoutError,
+    find_symbols,
+    find_tests_for_file,
+    get_repository_metadata,
     is_sensitive_path,
+    list_repository_files,
+    read_file,
+    resolve_commit_sha,
+    search_code,
     validate_repo_path,
 )
 
