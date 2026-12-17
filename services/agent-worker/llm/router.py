@@ -102,6 +102,7 @@ class LLMRouter:
             else TaskTokenBudget(
                 settings.TASK_TOKEN_BUDGET,
                 default_max_output_tokens=settings.LLM_PRIMARY_MAX_COMPLETION_TOKENS,
+                node_budgets=settings.node_token_budgets(),
             )
         )
         if rate_limiter is not None:
@@ -283,10 +284,15 @@ class LLMRouter:
                     stats.input_tokens += err.usage.input_tokens
                     stats.output_tokens += err.usage.output_tokens
                     stats.reasoning_tokens += err.usage.reasoning_tokens
-                    self._budget.record_usage(request.task_id, err.usage)
+                    self._budget.record_usage(request.task_id, err.usage, node=request.node)
                     await self._rate_limiter.reconcile_tokens(reservation, err.usage.total_tokens)
                 else:
-                    self._budget.record_usage(request.task_id, None, fallback_tokens=est_in)
+                    self._budget.record_usage(
+                        request.task_id,
+                        None,
+                        fallback_tokens=est_in,
+                        node=request.node,
+                    )
                     await self._rate_limiter.reconcile_tokens(reservation, est_in)
 
                 if structured_attempts < self._max_structured_retries:
@@ -328,7 +334,7 @@ class LLMRouter:
             stats.input_tokens += response.usage.input_tokens
             stats.output_tokens += response.usage.output_tokens
             stats.reasoning_tokens += response.usage.reasoning_tokens
-            self._budget.record_usage(request.task_id, response.usage)
+            self._budget.record_usage(request.task_id, response.usage, node=request.node)
             await self._rate_limiter.reconcile_tokens(reservation, response.usage.total_tokens)
             if response.rate_limit_headers:
                 self._rate_limiter.sync_from_headers(rate_config, response.rate_limit_headers)

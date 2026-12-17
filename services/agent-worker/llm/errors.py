@@ -75,7 +75,7 @@ class StructuredOutputError(LLMProviderError):
 
 
 class BudgetExceededError(LLMProviderError):
-    """Raised when a task's token budget would be exceeded."""
+    """Raised when a task's or node's token budget would be exceeded."""
 
     def __init__(
         self,
@@ -86,16 +86,19 @@ class BudgetExceededError(LLMProviderError):
         used_tokens: int,
         requested_tokens: int,
         budget: int,
+        node: str | None = None,
     ) -> None:
         self.task_id = task_id
         self.used_tokens = used_tokens
         self.requested_tokens = requested_tokens
         self.budget = budget
+        self.node = node
+        scope = f"Node '{node}' on task '{task_id}'" if node else f"Task '{task_id}'"
         super().__init__(
             provider,
             model,
             (
-                f"Task '{task_id}' token budget exceeded: "
+                f"{scope} token budget exceeded: "
                 f"used={used_tokens} + requested={requested_tokens} > budget={budget}"
             ),
         )

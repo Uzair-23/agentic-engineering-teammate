@@ -46,8 +46,8 @@ select = ["E", "F", "I", "B", "UP", "SIM"]
 python_version = "3.12"
 strict = true
 plugins = ["pydantic.mypy"]
-mypy_path = "."
-files = ["core", "graphs", "llm", "prompts", "state", "tools", "worker", "tests"]
+mypy_path = [".", "../.."]
+files = ["core", "graphs", "llm", "policies", "prompts", "state", "tools", "worker", "tests"]
 
 [[tool.mypy.overrides]]
 module = ["celery", "celery.*"]

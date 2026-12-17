@@ -83,6 +83,14 @@ class WorkerSettings(BaseSettings):
 
     LLM_MAX_REQUEST_TOKENS: int = Field(default=6000, gt=0)
     TASK_TOKEN_BUDGET: int = Field(gt=0)
+    NODE_TOKEN_BUDGET_UNDERSTAND_ISSUE: int = Field(default=3000, gt=0)
+    NODE_TOKEN_BUDGET_INVESTIGATE: int = Field(default=6000, gt=0)
+    NODE_TOKEN_BUDGET_REFINE: int = Field(default=6000, gt=0)
+    NODE_TOKEN_BUDGET_CREATE_PLAN: int = Field(default=12000, gt=0)
+    NODE_TOKEN_BUDGET_REPAIR_PLAN: int = Field(default=5000, gt=0)
+    PLAN_MAX_STEPS: int = Field(default=12, ge=1)
+    PLAN_MAX_FILES: int = Field(default=10, ge=1)
+    APPROVAL_TIMEOUT_MINUTES: int = Field(default=1440, ge=1)
     LLM_REQUEST_TIMEOUT_SECONDS: float = Field(gt=0.0)
     LLM_RATE_LIMIT_MAX_WAIT_SECONDS: float = Field(default=65.0, ge=0.0)
     LLM_MAX_TRANSIENT_RETRIES: int = Field(default=2, ge=0)
@@ -130,6 +138,16 @@ class WorkerSettings(BaseSettings):
         if raw.startswith("postgresql+asyncpg://"):
             return "postgresql://" + raw.removeprefix("postgresql+asyncpg://")
         return raw
+
+    def node_token_budgets(self) -> dict[str, int]:
+        """Return configured combined input+output token ceilings keyed by workflow node."""
+        return {
+            "understand_issue": self.NODE_TOKEN_BUDGET_UNDERSTAND_ISSUE,
+            "investigate": self.NODE_TOKEN_BUDGET_INVESTIGATE,
+            "refine": self.NODE_TOKEN_BUDGET_REFINE,
+            "create_plan": self.NODE_TOKEN_BUDGET_CREATE_PLAN,
+            "repair_plan": self.NODE_TOKEN_BUDGET_REPAIR_PLAN,
+        }
 
     @model_validator(mode="after")
     def _validate_provider_keys(self) -> WorkerSettings:

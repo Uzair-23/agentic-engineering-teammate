@@ -45,6 +45,7 @@ COPY services/sandbox-worker/checkout /app/services/sandbox-worker/checkout
 COPY services/agent-worker/core ./core
 COPY services/agent-worker/graphs ./graphs
 COPY services/agent-worker/llm ./llm
+COPY services/agent-worker/policies ./policies
 COPY services/agent-worker/prompts ./prompts
 COPY services/agent-worker/state ./state
 COPY services/agent-worker/tools ./tools

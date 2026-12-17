@@ -92,6 +92,10 @@ def test_optional_defaults_apply_when_unset(monkeypatch: pytest.MonkeyPatch) -> 
     assert settings.LLM_PRIMARY_MAX_COMPLETION_TOKENS == 2000
     assert settings.LLM_FALLBACK_MAX_COMPLETION_TOKENS == 2000
     assert settings.LLM_MAX_REQUEST_TOKENS == 6000
+    assert settings.PLAN_MAX_STEPS == 12
+    assert settings.PLAN_MAX_FILES == 10
+    assert settings.node_token_budgets()["create_plan"] == 12000
+    assert settings.node_token_budgets()["repair_plan"] == 5000
 
 
 @pytest.mark.parametrize(

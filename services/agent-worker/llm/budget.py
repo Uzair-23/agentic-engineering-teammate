@@ -13,13 +13,14 @@ def estimate_input_tokens(request: LLMRequest) -> int:
 
 
 class TaskTokenBudget:
-    """Tracks cumulative token usage per task against TASK_TOKEN_BUDGET."""
+    """Tracks cumulative token usage per task and per node against configured ceilings."""
 
     def __init__(
         self,
         task_budget: int,
         *,
         default_max_output_tokens: int = 2048,
+        node_budgets: dict[str, int] | None = None,
     ) -> None:
         if task_budget <= 0:
             raise ValueError("task_budget must be positive")
@@ -27,14 +28,23 @@ class TaskTokenBudget:
             raise ValueError("default_max_output_tokens must be positive")
         self._task_budget = task_budget
         self._default_max_output_tokens = default_max_output_tokens
+        self._node_budgets: dict[str, int] = dict(node_budgets or {})
         self._used_by_task: dict[str, int] = {}
+        self._used_by_task_node: dict[tuple[str, str], int] = {}
 
     @property
     def task_budget(self) -> int:
         return self._task_budget
 
+    @property
+    def node_budgets(self) -> dict[str, int]:
+        return dict(self._node_budgets)
+
     def used_tokens(self, task_id: str) -> int:
         return self._used_by_task.get(task_id, 0)
+
+    def node_used_tokens(self, task_id: str, node: str) -> int:
+        return self._used_by_task_node.get((task_id, node), 0)
 
     def remaining_tokens(self, task_id: str) -> int:
         return max(0, self._task_budget - self.used_tokens(task_id))
@@ -63,7 +73,7 @@ class TaskTokenBudget:
         model: str,
         max_completion_tokens: int | None = None,
     ) -> tuple[int, int]:
-        """Validate remaining task budget before invoking a provider."""
+        """Validate remaining task and per-node budgets before invoking a provider."""
         estimated_input, output_reservation = self.estimate_request_tokens(
             request,
             max_completion_tokens=max_completion_tokens,
@@ -79,6 +89,21 @@ class TaskTokenBudget:
                 requested_tokens=requested,
                 budget=self._task_budget,
             )
+
+        node_limit = self._node_budgets.get(request.node)
+        if node_limit is not None:
+            node_used = self.node_used_tokens(request.task_id, request.node)
+            if node_used + requested > node_limit:
+                raise BudgetExceededError(
+                    provider,
+                    model,
+                    task_id=request.task_id,
+                    used_tokens=node_used,
+                    requested_tokens=requested,
+                    budget=node_limit,
+                    node=request.node,
+                )
+
         return estimated_input, output_reservation
 
     def record_usage(
@@ -87,6 +112,7 @@ class TaskTokenBudget:
         usage: LLMUsage | None,
         *,
         fallback_tokens: int = 0,
+        node: str | None = None,
     ) -> int:
         """Record actual tokens consumed by an attempt and return updated task total."""
         if usage is not None:
@@ -99,4 +125,7 @@ class TaskTokenBudget:
             actual = max(0, fallback_tokens)
         updated = self.used_tokens(task_id) + actual
         self._used_by_task[task_id] = updated
+        if node:
+            key = (task_id, node)
+            self._used_by_task_node[key] = self._used_by_task_node.get(key, 0) + actual
         return updated
