@@ -1,4 +1,4 @@
-.PHONY: up down logs migrate seed smee eval eval-plan eval-code \
+.PHONY: up down logs migrate seed smee eval eval-plan eval-code eval-verify \
 	lint lint-api lint-worker lint-eval lint-github-client lint-repo-tools lint-sandbox-worker lint-shared-schemas lint-web \
 	format-api format-worker format-eval format-github-client format-repo-tools format-sandbox-worker format-shared-schemas \
 	typecheck typecheck-api typecheck-worker typecheck-eval typecheck-github-client typecheck-repo-tools typecheck-sandbox-worker typecheck-shared-schemas typecheck-web \
@@ -133,6 +133,9 @@ eval-plan:
 
 eval-code:
 	cd services/agent-worker && uv run python ../../evaluation/investigation/run_eval.py --stage code $(EVAL_ARGS)
+
+eval-verify:
+	cd services/agent-worker && uv run python ../../evaluation/investigation/run_eval.py --stage verify $(EVAL_ARGS)
 
 build-web:
 	cd apps/web && npm run build

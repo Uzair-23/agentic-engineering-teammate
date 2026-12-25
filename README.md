@@ -4,7 +4,7 @@ An AI software-engineering teammate that takes a well-scoped GitHub issue, inves
 
 ## Current Status
 
-**Phase 5: Sandbox isolation and coding workflow** (isolated `sandbox-manager` service in `services/sandbox-worker` enforcing non-root UID `10001`, `network_mode=none`, read-only rootfs, dropped capabilities, resource/workspace limits, and containment self-test; `SandboxClient` and LangGraph coding stage in `services/agent-worker` gated by `require_approved_plan` with AST-window inspection, bounded retry, secret scanning, and static checks; `/api/v1/tasks/{id}/diff`, `/executions`, and `coding_summary` in `services/api`; plain-text diff/log/static-check UI on `/tasks/[id]`; and `--stage code` in `evaluation/investigation/run_eval.py`).
+**Phase 6: Verification, test runner, bounded repair loop, and diff review** (persistent sandbox lifetime with `ensure_sandbox` rematerialization and `POST /v1/sandboxes/{run_id}/run-tests`, cached baseline comparison, deterministic pytest failure classification, optional feature-flagged `SANDBOX_DEPENDENCY_INSTALL_ENABLED` wheel-only installer behind an allowlisted `egress-proxy`, bounded repair loop (`REPAIR_MAX_ATTEMPTS=2`), deterministic pre-checked and citation-verified diff review, `GET /api/v1/tasks/{id}/verification` + `verification_summary`, `/tasks/[id]` plain-text verification/review/repair UI, and `--stage verify` evaluation).
 
 ## Repository Layout
 

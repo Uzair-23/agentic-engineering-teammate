@@ -96,6 +96,42 @@ jobs:
       - name: Run pytest
         run: uv run pytest -v
 
+  repo-tools:
+    name: Repo Tools (lint, types, pytest)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: packages/repo-tools
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv (Python 3.12)
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: packages/repo-tools/uv.lock
+
+      - name: Install ripgrep
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ripgrep
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Ruff lint
+        run: uv run ruff check .
+
+      - name: Ruff format check
+        run: uv run ruff format --check .
+
+      - name: Mypy strict type check
+        run: uv run mypy .
+
+      - name: Run pytest
+        run: uv run pytest -v
+
   agent-worker:
     name: Agent Worker (lint, types, mocked pytest)
     runs-on: ubuntu-latest
@@ -149,11 +185,13 @@ jobs:
       LLM_FALLBACK_TPD: "200000"
       LLM_FALLBACK_MAX_COMPLETION_TOKENS: "2000"
       LLM_MAX_REQUEST_TOKENS: "6000"
-      TASK_TOKEN_BUDGET: "45000"
+      TASK_TOKEN_BUDGET: "60000"
       PLAN_MAX_STEPS: "12"
       PLAN_MAX_FILES: "10"
       APPROVAL_TIMEOUT_MINUTES: "1440"
       LLM_REQUEST_TIMEOUT_SECONDS: "60"
+      REPAIR_MAX_ATTEMPTS: "2"
+      TEST_BROAD_MAX_TESTS: "200"
 
     steps:
       - name: Checkout repository
@@ -320,6 +358,42 @@ jobs:
           python-version: "3.12"
           enable-cache: true
           cache-dependency-glob: packages/shared-schemas/uv.lock
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Ruff lint
+        run: uv run ruff check .
+
+      - name: Ruff format check
+        run: uv run ruff format --check .
+
+      - name: Mypy strict type check
+        run: uv run mypy .
+
+      - name: Run pytest
+        run: uv run pytest -v
+
+  repo-tools:
+    name: Repo Tools (lint, types, pytest)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: packages/repo-tools
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv (Python 3.12)
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: packages/repo-tools/uv.lock
+
+      - name: Install ripgrep
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ripgrep
 
       - name: Install dependencies
         run: uv sync --frozen

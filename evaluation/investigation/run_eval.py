@@ -45,6 +45,9 @@ from shared_schemas import (  # noqa: E402
     InvestigationReport,
     PlanArtifactMetadata,
     StaticCheckReport,
+    TestRunResult,
+    VerificationOutcome,
+    VerificationResult,
 )
 from sqlalchemy import select  # noqa: E402
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine  # noqa: E402
@@ -55,11 +58,13 @@ from policies.command_policy import is_allowed_command  # noqa: E402
 from prompts.coding import PROMPT_VERSION as CODING_PROMPT_VERSION  # noqa: E402
 from prompts.investigation import PROMPT_VERSION  # noqa: E402
 from prompts.planning import PROMPT_VERSION as PLANNING_PROMPT_VERSION  # noqa: E402
+from prompts.repair import PROMPT_VERSION as REPAIR_PROMPT_VERSION  # noqa: E402
+from prompts.review import PROMPT_VERSION as REVIEW_PROMPT_VERSION  # noqa: E402
 from worker.runner import run_investigation_async, run_resume_async  # noqa: E402
 
 CaseRunStatus = Literal["completed", "failed", "quota_exhausted"]
 QuotaLimitKind = Literal["tpd_exhausted", "rpd_exhausted"]
-EvalStage = Literal["investigation", "plan", "code"]
+EvalStage = Literal["investigation", "plan", "code", "verify"]
 
 _QUOTA_FAILURE_REASONS = frozenset({"RATE_LIMIT_TPD_EXHAUSTED", "RATE_LIMIT_RPD_EXHAUSTED"})
 _DEFAULT_DATASET_PATH = _REPO_ROOT / "evaluation" / "investigation_cases.json"
@@ -129,6 +134,23 @@ class CodeCaseMetrics(BaseModel):
     coding_failure_reason: str | None = None
 
 
+class VerifyCaseMetrics(BaseModel):
+    """Deterministic Phase 6 verification metrics for investigated cases."""
+
+    verification_outcome: VerificationOutcome | None = None
+    verification_reasons: list[str] = Field(default_factory=list)
+    relevant_tests_passed_after_coding: bool = False
+    repair_attempts_used: int = 0
+    repair_succeeded: bool = False
+    scope_stopped: bool = False
+    classification_counts: dict[str, int] = Field(default_factory=dict)
+    review_incomplete: bool = False
+    verify_llm_calls: int = 0
+    verify_tokens: int = 0
+    sandbox_duration_ms: int = 0
+    verification_failure_reason: str | None = None
+
+
 class CaseMetrics(BaseModel):
     """Deterministic scoring and telemetry for one case evaluation run."""
 
@@ -158,6 +180,7 @@ class CaseMetrics(BaseModel):
     failure_reason: str | None = None
     plan_metrics: PlanCaseMetrics | None = None
     code_metrics: CodeCaseMetrics | None = None
+    verify_metrics: VerifyCaseMetrics | None = None
     recorded_at: str
 
 
@@ -225,6 +248,22 @@ class ModelAggregateMetrics(BaseModel):
     code_total_tokens: int = 0
     code_total_sandbox_duration_ms: int = 0
     code_mean_sandbox_duration_ms: float | None = None
+    verify_applicable_cases: int = 0
+    verify_completed_cases: int = 0
+    verify_ready_for_review_count: int = 0
+    verify_needs_human_review_count: int = 0
+    verify_reason_counts: dict[str, int] = Field(default_factory=dict)
+    verify_relevant_tests_passed_count: int = 0
+    verify_repair_attempted_cases: int = 0
+    verify_repair_attempts_total: int = 0
+    verify_repair_succeeded_count: int = 0
+    verify_scope_stop_count: int = 0
+    verify_classification_counts: dict[str, int] = Field(default_factory=dict)
+    verify_review_incomplete_count: int = 0
+    verify_total_llm_calls: int = 0
+    verify_total_tokens: int = 0
+    verify_total_sandbox_duration_ms: int = 0
+    verify_mean_sandbox_duration_ms: float | None = None
 
 
 class EvalStore(BaseModel):
@@ -255,6 +294,9 @@ class PipelineCaseOutcome(BaseModel):
     sandbox_duration_ms: int = 0
     code_retry_count: int = 0
     coding_failure_reason: str | None = None
+    verification_result: VerificationResult | None = None
+    verify_llm_calls: int = 0
+    verify_tokens: int = 0
     llm_calls: int = 0
     tokens: int = 0
     latency_ms: float = 0.0
@@ -501,6 +543,63 @@ def score_case_code(
     )
 
 
+def score_case_verify(
+    *,
+    verification_result: VerificationResult | None,
+    verify_llm_calls: int = 0,
+    verify_tokens: int = 0,
+    sandbox_duration_ms: int = 0,
+    verification_failure_reason: str | None = None,
+) -> VerifyCaseMetrics:
+    """Deterministically score Phase 6 verification outcomes from stored artifacts."""
+    if verification_result is None:
+        return VerifyCaseMetrics(
+            verify_llm_calls=max(0, verify_llm_calls),
+            verify_tokens=max(0, verify_tokens),
+            sandbox_duration_ms=max(0, sandbox_duration_ms),
+            verification_failure_reason=verification_failure_reason,
+        )
+
+    parsed_runs: list[TestRunResult] = []
+    classification_counts: dict[str, int] = {}
+    for raw_run in verification_result.test_runs:
+        try:
+            run_obj = TestRunResult.model_validate(raw_run)
+        except Exception:
+            continue
+        parsed_runs.append(run_obj)
+        classification_counts[run_obj.classification] = (
+            classification_counts.get(run_obj.classification, 0) + 1
+        )
+
+    relevant_runs = [run for run in parsed_runs if run.phase == "relevant"]
+    relevant_passed = bool(relevant_runs) and relevant_runs[-1].classification == "passed"
+    attempts_used = len(verification_result.repair_attempts)
+    repair_succeeded = attempts_used > 0 and relevant_passed
+    scope_stopped = "REPAIR_OUT_OF_SCOPE" in verification_result.reasons or any(
+        "OUT_OF_SCOPE" in attempt.result.upper() for attempt in verification_result.repair_attempts
+    )
+    review_incomplete = bool(
+        verification_result.review_report is not None
+        and verification_result.review_report.review_incomplete
+    )
+
+    return VerifyCaseMetrics(
+        verification_outcome=verification_result.outcome,
+        verification_reasons=list(verification_result.reasons),
+        relevant_tests_passed_after_coding=relevant_passed,
+        repair_attempts_used=attempts_used,
+        repair_succeeded=repair_succeeded,
+        scope_stopped=scope_stopped,
+        classification_counts=classification_counts,
+        review_incomplete=review_incomplete,
+        verify_llm_calls=max(0, verify_llm_calls),
+        verify_tokens=max(0, verify_tokens),
+        sandbox_duration_ms=max(0, sandbox_duration_ms),
+        verification_failure_reason=verification_failure_reason,
+    )
+
+
 def score_case_report(
     case: EvalCase,
     report: InvestigationReport,
@@ -516,6 +615,7 @@ def score_case_report(
     stage: EvalStage = "investigation",
     plan_metrics: PlanCaseMetrics | None = None,
     code_metrics: CodeCaseMetrics | None = None,
+    verify_metrics: VerifyCaseMetrics | None = None,
 ) -> CaseMetrics:
     """Deterministically score a single InvestigationReport against an EvalCase."""
     expected_norm = [normalize_repo_path(p) for p in case.expected_files if p.strip()]
@@ -569,6 +669,7 @@ def score_case_report(
         failure_reason=None,
         plan_metrics=plan_metrics,
         code_metrics=code_metrics,
+        verify_metrics=verify_metrics,
         recorded_at=datetime.now(UTC).isoformat(),
     )
 
@@ -712,6 +813,41 @@ def aggregate_model_metrics(
     code_dur_total = sum(cm.sandbox_duration_ms for cm in code_entries)
     code_dur_mean = round(code_dur_total / code_applicable, 2) if code_applicable > 0 else None
 
+    verify_entries = [e.verify_metrics for e in deduped if e.verify_metrics is not None]
+    verify_applicable = len(verify_entries)
+    verify_completed_entries = [vm for vm in verify_entries if vm.verification_outcome is not None]
+    verify_ready_count = sum(
+        1 for vm in verify_completed_entries if vm.verification_outcome == "ready_for_review"
+    )
+    verify_needs_count = sum(
+        1 for vm in verify_completed_entries if vm.verification_outcome == "needs_human_review"
+    )
+    verify_reason_counts: dict[str, int] = {}
+    verify_classification_counts: dict[str, int] = {}
+    for vm in verify_completed_entries:
+        for reason in vm.verification_reasons:
+            verify_reason_counts[reason] = verify_reason_counts.get(reason, 0) + 1
+        for cls_name, cnt in vm.classification_counts.items():
+            verify_classification_counts[cls_name] = (
+                verify_classification_counts.get(cls_name, 0) + cnt
+            )
+    verify_relevant_passed = sum(
+        1 for vm in verify_completed_entries if vm.relevant_tests_passed_after_coding
+    )
+    verify_repair_attempted = sum(
+        1 for vm in verify_completed_entries if vm.repair_attempts_used > 0
+    )
+    verify_repair_attempts_total = sum(vm.repair_attempts_used for vm in verify_completed_entries)
+    verify_repair_succeeded = sum(1 for vm in verify_completed_entries if vm.repair_succeeded)
+    verify_scope_stopped = sum(1 for vm in verify_completed_entries if vm.scope_stopped)
+    verify_review_incomplete = sum(1 for vm in verify_completed_entries if vm.review_incomplete)
+    verify_calls = sum(vm.verify_llm_calls for vm in verify_entries)
+    verify_tokens = sum(vm.verify_tokens for vm in verify_entries)
+    verify_dur_total = sum(vm.sandbox_duration_ms for vm in verify_entries)
+    verify_dur_mean = (
+        round(verify_dur_total / verify_applicable, 2) if verify_applicable > 0 else None
+    )
+
     return ModelAggregateMetrics(
         model=model,
         dataset=dataset.dataset,
@@ -774,6 +910,22 @@ def aggregate_model_metrics(
         code_total_tokens=code_tokens,
         code_total_sandbox_duration_ms=code_dur_total,
         code_mean_sandbox_duration_ms=code_dur_mean,
+        verify_applicable_cases=verify_applicable,
+        verify_completed_cases=len(verify_completed_entries),
+        verify_ready_for_review_count=verify_ready_count,
+        verify_needs_human_review_count=verify_needs_count,
+        verify_reason_counts=verify_reason_counts,
+        verify_relevant_tests_passed_count=verify_relevant_passed,
+        verify_repair_attempted_cases=verify_repair_attempted,
+        verify_repair_attempts_total=verify_repair_attempts_total,
+        verify_repair_succeeded_count=verify_repair_succeeded,
+        verify_scope_stop_count=verify_scope_stopped,
+        verify_classification_counts=verify_classification_counts,
+        verify_review_incomplete_count=verify_review_incomplete,
+        verify_total_llm_calls=verify_calls,
+        verify_total_tokens=verify_tokens,
+        verify_total_sandbox_duration_ms=verify_dur_total,
+        verify_mean_sandbox_duration_ms=verify_dur_mean,
     )
 
 
@@ -1192,6 +1344,177 @@ def render_markdown_summary(dataset: EvalDataset, store: EvalStore) -> str:
         )
         lines.append("")
 
+    if any(aggregates[m].verify_applicable_cases > 0 for m in models):
+        lines.append("## Verification Stage Metrics (Phase 6)")
+        lines.append("")
+        lines.append(
+            "> **Important:** Verification evaluation measures whether the system's own checks "
+            "pass (relevant/broad pytest runs, bounded repair loop, and diff review), **NOT** "
+            "whether a fix is truly correct, because the sample repository's visible tests are "
+            "the only oracle."
+        )
+        lines.append("")
+        lines.extend([header, separator])
+        lines.append(
+            _row(
+                "Verification cases evaluated (`expected_outcome=investigated`)",
+                [
+                    f"{aggregates[m].verify_applicable_cases}/{aggregates[m].dataset_total_cases}"
+                    for m in models
+                ],
+            )
+        )
+        lines.append(
+            _row(
+                "Ready for human review",
+                [
+                    _fmt_ratio(
+                        aggregates[m].verify_ready_for_review_count,
+                        aggregates[m].verify_completed_cases,
+                    )
+                    for m in models
+                ],
+            )
+        )
+        lines.append(
+            _row(
+                "Needs human review",
+                [
+                    _fmt_ratio(
+                        aggregates[m].verify_needs_human_review_count,
+                        aggregates[m].verify_completed_cases,
+                    )
+                    for m in models
+                ],
+            )
+        )
+        lines.append(
+            _row(
+                "Needs-review reasons",
+                [
+                    (
+                        ", ".join(
+                            f"`{k}`={v}"
+                            for k, v in sorted(aggregates[m].verify_reason_counts.items())
+                        )
+                        if aggregates[m].verify_reason_counts
+                        else "none"
+                    )
+                    for m in models
+                ],
+            )
+        )
+        lines.append(
+            _row(
+                "Relevant tests pass after coding",
+                [
+                    _fmt_ratio(
+                        aggregates[m].verify_relevant_tests_passed_count,
+                        aggregates[m].verify_completed_cases,
+                    )
+                    for m in models
+                ],
+            )
+        )
+        lines.append(
+            _row(
+                "Repair attempts used (total / cases)",
+                [
+                    f"{aggregates[m].verify_repair_attempts_total} "
+                    f"({aggregates[m].verify_repair_attempted_cases}/"
+                    f"{aggregates[m].verify_completed_cases} cases)"
+                    for m in models
+                ],
+            )
+        )
+        lines.append(
+            _row(
+                "Repair success rate",
+                [
+                    _fmt_ratio(
+                        aggregates[m].verify_repair_succeeded_count,
+                        aggregates[m].verify_repair_attempted_cases,
+                    )
+                    for m in models
+                ],
+            )
+        )
+        lines.append(
+            _row(
+                "Scope-stop count",
+                [
+                    _fmt_ratio(
+                        aggregates[m].verify_scope_stop_count,
+                        aggregates[m].verify_completed_cases,
+                    )
+                    for m in models
+                ],
+            )
+        )
+        lines.append(
+            _row(
+                "Review incomplete rate",
+                [
+                    _fmt_ratio(
+                        aggregates[m].verify_review_incomplete_count,
+                        aggregates[m].verify_completed_cases,
+                    )
+                    for m in models
+                ],
+            )
+        )
+        lines.append(
+            _row(
+                "Test classifications",
+                [
+                    (
+                        ", ".join(
+                            f"`{k}`={v}"
+                            for k, v in sorted(aggregates[m].verify_classification_counts.items())
+                        )
+                        if aggregates[m].verify_classification_counts
+                        else "none"
+                    )
+                    for m in models
+                ],
+            )
+        )
+        lines.append(
+            _row(
+                "Verify LLM calls (repair+review)",
+                [
+                    f"{aggregates[m].verify_total_llm_calls} "
+                    f"(n={aggregates[m].verify_applicable_cases})"
+                    for m in models
+                ],
+            )
+        )
+        lines.append(
+            _row(
+                "Verify tokens (repair+review)",
+                [
+                    f"{aggregates[m].verify_total_tokens} "
+                    f"(n={aggregates[m].verify_applicable_cases})"
+                    for m in models
+                ],
+            )
+        )
+        lines.append(
+            _row(
+                "Verify mean sandbox duration (ms)",
+                [
+                    (
+                        f"{aggregates[m].verify_mean_sandbox_duration_ms:.1f} ms "
+                        f"(n={aggregates[m].verify_applicable_cases})"
+                        if aggregates[m].verify_mean_sandbox_duration_ms is not None
+                        else "N/A (n=0)"
+                    )
+                    for m in models
+                ],
+            )
+        )
+        lines.append("")
+
     for model in models:
         agg = aggregates[model]
         entries = _latest_entries_by_case(by_model[model])
@@ -1374,7 +1697,7 @@ async def execute_evaluation(
                     plan_llm_calls=outcome.plan_llm_calls,
                     plan_tokens=outcome.plan_tokens,
                 )
-                if stage in {"plan", "code"} and case.expected_outcome == "investigated"
+                if stage in {"plan", "code", "verify"} and case.expected_outcome == "investigated"
                 else None
             )
             code_metrics = (
@@ -1390,7 +1713,18 @@ async def execute_evaluation(
                     sandbox_duration_ms=outcome.sandbox_duration_ms,
                     coding_failure_reason=outcome.coding_failure_reason,
                 )
-                if stage == "code" and case.expected_outcome == "investigated"
+                if stage in {"code", "verify"} and case.expected_outcome == "investigated"
+                else None
+            )
+            verify_metrics = (
+                score_case_verify(
+                    verification_result=outcome.verification_result,
+                    verify_llm_calls=outcome.verify_llm_calls,
+                    verify_tokens=outcome.verify_tokens,
+                    sandbox_duration_ms=outcome.sandbox_duration_ms,
+                    verification_failure_reason=outcome.failure_reason,
+                )
+                if stage == "verify" and case.expected_outcome == "investigated"
                 else None
             )
             metrics = score_case_report(
@@ -1407,6 +1741,7 @@ async def execute_evaluation(
                 stage=stage,
                 plan_metrics=plan_metrics,
                 code_metrics=code_metrics,
+                verify_metrics=verify_metrics,
             )
             store.results[cache_key] = metrics
         else:
@@ -1424,7 +1759,23 @@ async def execute_evaluation(
                     coding_failure_reason=outcome.coding_failure_reason or outcome.failure_reason,
                 )
                 if (
-                    stage == "code"
+                    stage in {"code", "verify"}
+                    and outcome.status == "failed"
+                    and case.expected_outcome == "investigated"
+                    and outcome.plan_approved
+                )
+                else None
+            )
+            verify_metrics_failed = (
+                score_case_verify(
+                    verification_result=outcome.verification_result,
+                    verify_llm_calls=outcome.verify_llm_calls,
+                    verify_tokens=outcome.verify_tokens,
+                    sandbox_duration_ms=outcome.sandbox_duration_ms,
+                    verification_failure_reason=outcome.failure_reason,
+                )
+                if (
+                    stage == "verify"
                     and outcome.status == "failed"
                     and case.expected_outcome == "investigated"
                     and outcome.plan_approved
@@ -1457,6 +1808,7 @@ async def execute_evaluation(
                 latency_ms=round(outcome.latency_ms, 2),
                 failure_reason=outcome.failure_reason,
                 code_metrics=code_metrics_failed,
+                verify_metrics=verify_metrics_failed,
                 recorded_at=datetime.now(UTC).isoformat(),
             )
             store.results[cache_key] = metrics
@@ -1548,9 +1900,9 @@ async def approve_eval_plan_programmatically(
 async def _run_cli_live(args: argparse.Namespace) -> int:
     stage: EvalStage = args.stage
     allow_eval_plan_approval = bool(getattr(args, "allow_eval_plan_approval", False))
-    if stage == "code" and not args.dry_run and not allow_eval_plan_approval:
+    if stage in {"code", "verify"} and not args.dry_run and not allow_eval_plan_approval:
         raise EvalConfigurationError(
-            "--stage code requires explicit --allow-eval-plan-approval "
+            f"--stage {stage} requires explicit --allow-eval-plan-approval "
             "(eval-only flag; never used by product UI)"
         )
 
@@ -1565,8 +1917,13 @@ async def _run_cli_live(args: argparse.Namespace) -> int:
         prompt_version = PROMPT_VERSION
     elif stage == "plan":
         prompt_version = f"{PROMPT_VERSION}+{PLANNING_PROMPT_VERSION}"
-    else:
+    elif stage == "code":
         prompt_version = f"{PROMPT_VERSION}+{PLANNING_PROMPT_VERSION}+{CODING_PROMPT_VERSION}"
+    else:
+        prompt_version = (
+            f"{PROMPT_VERSION}+{PLANNING_PROMPT_VERSION}+{CODING_PROMPT_VERSION}"
+            f"+{REPAIR_PROMPT_VERSION}+{REVIEW_PROMPT_VERSION}"
+        )
 
     if args.dry_run:
         sha = args.commit_sha or "dry-run-head"
@@ -1721,8 +2078,11 @@ async def _run_cli_live(args: argparse.Namespace) -> int:
                 )
                 await session.commit()
 
-            run_plan_stage = stage in {"plan", "code"} and case.expected_outcome == "investigated"
-            run_code_stage = stage == "code" and case.expected_outcome == "investigated"
+            run_plan_stage = (
+                stage in {"plan", "code", "verify"} and case.expected_outcome == "investigated"
+            )
+            run_code_stage = stage in {"code", "verify"} and case.expected_outcome == "investigated"
+            run_verify_stage = stage == "verify" and case.expected_outcome == "investigated"
             plan_approved = False
             try:
                 await run_investigation_async(
@@ -1752,6 +2112,7 @@ async def _run_cli_live(args: argparse.Namespace) -> int:
                             redis_client=redis_client,
                             github_client=github_client,
                             router=router,
+                            stop_after_coding=(stage == "code"),
                         )
             except RateLimitExceededError as exc:
                 elapsed_ms = (time.perf_counter() - started) * 1000.0
@@ -1854,6 +2215,21 @@ async def _run_cli_live(args: argparse.Namespace) -> int:
                     if run_code_stage
                     else None
                 )
+                verify_art = (
+                    (
+                        await session.execute(
+                            select(Artifact)
+                            .where(
+                                Artifact.run_id == run_id,
+                                Artifact.artifact_type == "verification_result",
+                            )
+                            .order_by(Artifact.created_at.desc())
+                            .limit(1)
+                        )
+                    ).scalar_one_or_none()
+                    if run_verify_stage
+                    else None
+                )
                 events = (
                     (await session.execute(select(AgentEvent).where(AgentEvent.run_id == run_id)))
                     .scalars()
@@ -1866,6 +2242,8 @@ async def _run_cli_live(args: argparse.Namespace) -> int:
             plan_tokens = 0
             code_llm_calls = 0
             code_tokens = 0
+            verify_llm_calls = 0
+            verify_tokens = 0
             sandbox_ts: list[datetime] = []
             detected_quota: QuotaLimitKind | None = _quota_kind_from_reason(db_task.failure_reason)
             for ev in events:
@@ -1885,6 +2263,10 @@ async def _run_cli_live(args: argparse.Namespace) -> int:
                         code_llm_calls += 1
                         if isinstance(total, int | float):
                             code_tokens += int(total)
+                    elif node_name in {"repair", "review"}:
+                        verify_llm_calls += 1
+                        if isinstance(total, int | float):
+                            verify_tokens += int(total)
                 elif ev.event_type == "run_failed" and isinstance(ev.payload, dict):
                     detected_quota = detected_quota or _quota_kind_from_reason(
                         db_task.failure_reason,
@@ -1909,6 +2291,11 @@ async def _run_cli_live(args: argparse.Namespace) -> int:
             checks_meta = (
                 StaticCheckReport.model_validate(checks_art.artifact_metadata)
                 if checks_art is not None
+                else None
+            )
+            verification_res = (
+                VerificationResult.model_validate(verify_art.artifact_metadata)
+                if verify_art is not None
                 else None
             )
 
@@ -1961,6 +2348,9 @@ async def _run_cli_live(args: argparse.Namespace) -> int:
                     code_tokens=code_tokens,
                     sandbox_duration_ms=sandbox_duration_ms,
                     coding_failure_reason=db_task.failure_reason,
+                    verification_result=verification_res,
+                    verify_llm_calls=verify_llm_calls,
+                    verify_tokens=verify_tokens,
                     llm_calls=llm_calls or report.metadata.llm_calls,
                     tokens=tokens or report.metadata.tokens,
                     latency_ms=elapsed_ms,
@@ -1983,6 +2373,9 @@ async def _run_cli_live(args: argparse.Namespace) -> int:
                 code_llm_calls=code_llm_calls,
                 code_tokens=code_tokens,
                 sandbox_duration_ms=sandbox_duration_ms,
+                verification_result=verification_res,
+                verify_llm_calls=verify_llm_calls,
+                verify_tokens=verify_tokens,
                 llm_calls=llm_calls or report.metadata.llm_calls,
                 tokens=tokens or report.metadata.tokens,
                 latency_ms=elapsed_ms,
@@ -2072,16 +2465,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--stage",
-        choices=("investigation", "plan", "code"),
+        choices=("investigation", "plan", "code", "verify"),
         default="investigation",
-        help="Evaluation stage: 'investigation' (Phase 3), 'plan' (Phase 4), or 'code' (Phase 5).",
+        help=(
+            "Evaluation stage: 'investigation' (Phase 3), 'plan' (Phase 4), "
+            "'code' (Phase 5), or 'verify' (Phase 6)."
+        ),
     )
     parser.add_argument(
         "--allow-eval-plan-approval",
         action="store_true",
         help=(
-            "Eval-only flag authorizing programmatic plan approval during --stage code runs. "
-            "Never used by the product API or UI."
+            "Eval-only flag authorizing programmatic plan approval during --stage code "
+            "and --stage verify runs. Never used by the product API or UI."
         ),
     )
     return parser
