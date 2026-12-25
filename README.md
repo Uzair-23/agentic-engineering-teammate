@@ -189,3 +189,22 @@ Or per service:
 - `make logs` — Follow Compose logs
 - `make down` — Stop containers while preserving the `postgres_data` volume
 - `docker compose down -v` — Stop containers and remove `postgres_data` (resets local DB)
+
+## Creating a pull request
+
+By default, external GitHub writes are disabled (`GITHUB_WRITE_ENABLED=false` in `.env.example`). When a task reaches `AWAITING_HUMAN_REVIEW`, the dashboard displays the verification verdict, diff, test report, and a deterministic plain-text preview of the draft PR title and body.
+
+To enable branch and **draft** PR creation on a repository you control:
+
+1. **Update GitHub App permissions** in your GitHub App settings (**Permissions & events**):
+   - **Contents:** `Read and write`
+   - **Pull requests:** `Read and write`
+   - **Issues:** `Read-only`
+   - **Metadata:** `Read-only`
+   - Under **Subscribe to events**, enable **Pull request** so PR state changes (`opened`, `closed`, `reopened`, `ready_for_review`, `converted_to_draft`, `synchronize`) sync back to the dashboard.
+2. **Accept the updated permissions** on the GitHub App installation (**Installations -> Configure -> Review new permissions -> Accept**). If the installation has not accepted the new permissions, publishing stops safely with `GITHUB_PERMISSION_NOT_GRANTED`.
+3. **Enable the write kill switch** in your local `.env` (never commit `.env` or real secrets):
+   ```env
+   GITHUB_WRITE_ENABLED=true
+   ```
+4. **Approve in the dashboard**: On `/tasks/<task-id>`, click **Approve and create draft PR** and confirm the dialog. The worker verifies the approval hashes, creates the branch and commit via Git Data APIs, opens a **draft** pull request (`draft=true`), and links it to the task and `/tasks/<task-id>/report`. It never merges PRs or force-pushes.

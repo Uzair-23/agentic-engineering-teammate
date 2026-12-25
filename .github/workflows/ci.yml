@@ -58,6 +58,7 @@ jobs:
       CORS_ORIGINS: http://localhost:3000
       DEV_USER_EMAIL: ci-dev@example.com
       GITHUB_INTEGRATION_ENABLED: "false"
+      GITHUB_WRITE_ENABLED: "false"
       GITHUB_API_BASE_URL: https://api.github.com
       REPO_MAX_SIZE_MB: "50"
       REPO_MAX_FILE_COUNT: "1000"
@@ -192,6 +193,7 @@ jobs:
       LLM_REQUEST_TIMEOUT_SECONDS: "60"
       REPAIR_MAX_ATTEMPTS: "2"
       TEST_BROAD_MAX_TESTS: "200"
+      GITHUB_WRITE_ENABLED: "false"
 
     steps:
       - name: Checkout repository

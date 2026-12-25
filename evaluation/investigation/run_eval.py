@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -28,6 +29,7 @@ from app.models import (  # noqa: E402
     Approval,
     Artifact,
     GitHubInstallation,
+    PullRequest,
     Repository,
     Task,
     TaskRun,
@@ -44,10 +46,17 @@ from shared_schemas import (  # noqa: E402
     InvestigationOutcome,
     InvestigationReport,
     PlanArtifactMetadata,
+    PRClaimInputs,
+    PRClaimVerificationError,
+    PRContentInputs,
+    PRTestRunClaim,
     StaticCheckReport,
     TestRunResult,
     VerificationOutcome,
     VerificationResult,
+    build_pr_body,
+    build_pr_title,
+    verify_pr_claims,
 )
 from sqlalchemy import select  # noqa: E402
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine  # noqa: E402
@@ -64,7 +73,7 @@ from worker.runner import run_investigation_async, run_resume_async  # noqa: E40
 
 CaseRunStatus = Literal["completed", "failed", "quota_exhausted"]
 QuotaLimitKind = Literal["tpd_exhausted", "rpd_exhausted"]
-EvalStage = Literal["investigation", "plan", "code", "verify"]
+EvalStage = Literal["investigation", "plan", "code", "verify", "e2e"]
 
 _QUOTA_FAILURE_REASONS = frozenset({"RATE_LIMIT_TPD_EXHAUSTED", "RATE_LIMIT_RPD_EXHAUSTED"})
 _DEFAULT_DATASET_PATH = _REPO_ROOT / "evaluation" / "investigation_cases.json"
@@ -151,6 +160,22 @@ class VerifyCaseMetrics(BaseModel):
     verification_failure_reason: str | None = None
 
 
+class E2eCaseMetrics(BaseModel):
+    """Deterministic Phase 7 end-to-end metrics (through final-review gate or draft PR)."""
+
+    outcome: VerificationOutcome | None = None
+    pr_preview_built: bool = False
+    verify_pr_claims_passed: bool = False
+    body_sections_present: list[str] = Field(default_factory=list)
+    sanitization_findings: list[str] = Field(default_factory=list)
+    pr_created: bool = False
+    pr_number: int | None = None
+    pr_url: str | None = None
+    total_tokens: int = 0
+    total_llm_calls: int = 0
+    duration_ms: float = 0.0
+
+
 class CaseMetrics(BaseModel):
     """Deterministic scoring and telemetry for one case evaluation run."""
 
@@ -181,6 +206,7 @@ class CaseMetrics(BaseModel):
     plan_metrics: PlanCaseMetrics | None = None
     code_metrics: CodeCaseMetrics | None = None
     verify_metrics: VerifyCaseMetrics | None = None
+    e2e_metrics: E2eCaseMetrics | None = None
     recorded_at: str
 
 
@@ -264,6 +290,15 @@ class ModelAggregateMetrics(BaseModel):
     verify_total_tokens: int = 0
     verify_total_sandbox_duration_ms: int = 0
     verify_mean_sandbox_duration_ms: float | None = None
+    e2e_applicable_cases: int = 0
+    e2e_pr_preview_built_count: int = 0
+    e2e_verify_pr_claims_passed_count: int = 0
+    e2e_all_sections_present_count: int = 0
+    e2e_clean_sanitization_count: int = 0
+    e2e_pr_created_count: int = 0
+    e2e_total_tokens: int = 0
+    e2e_total_llm_calls: int = 0
+    e2e_mean_duration_ms: float | None = None
 
 
 class EvalStore(BaseModel):
@@ -297,6 +332,7 @@ class PipelineCaseOutcome(BaseModel):
     verification_result: VerificationResult | None = None
     verify_llm_calls: int = 0
     verify_tokens: int = 0
+    e2e_metrics: E2eCaseMetrics | None = None
     llm_calls: int = 0
     tokens: int = 0
     latency_ms: float = 0.0
@@ -600,6 +636,120 @@ def score_case_verify(
     )
 
 
+_REQUIRED_PR_BODY_SECTIONS: tuple[str, ...] = (
+    "## Summary",
+    "## Issue",
+    "## Changes",
+    "## Tests",
+    "## Review notes",
+)
+_RAW_HTML_RE = re.compile(r"<(?:script|img|details|summary|iframe|svg)\b|</details>", re.IGNORECASE)
+_HTML_COMMENT_CHECK_RE = re.compile(r"<!--")
+_MD_LINK_CHECK_RE = re.compile(r"\]\((?:https?|ftp|javascript|data):", re.IGNORECASE)
+_UNNEUTRALIZED_MENTION_RE = re.compile(r"(?<![`\\])@[A-Za-z0-9_-]+")
+
+
+def score_case_e2e(
+    *,
+    task_id: str,
+    run_id: str,
+    issue_number: int,
+    issue_title: str,
+    plan_meta: PlanArtifactMetadata | None,
+    diff_meta: CodeDiffArtifactMetadata | None,
+    verification_result: VerificationResult | None,
+    test_runs: Sequence[TestRunResult],
+    base_branch: str = "main",
+    max_body_chars: int = 32000,
+    total_tokens: int = 0,
+    total_llm_calls: int = 0,
+    duration_ms: float = 0.0,
+    pr_number: int | None = None,
+    pr_url: str | None = None,
+) -> E2eCaseMetrics:
+    """Build PR preview deterministically and verify claims, sections, and sanitization."""
+    if plan_meta is None or diff_meta is None or verification_result is None:
+        return E2eCaseMetrics(
+            outcome=verification_result.outcome if verification_result is not None else None,
+            pr_preview_built=False,
+            verify_pr_claims_passed=False,
+            pr_created=pr_number is not None,
+            pr_number=pr_number,
+            pr_url=pr_url,
+            total_tokens=max(0, total_tokens),
+            total_llm_calls=max(0, total_llm_calls),
+            duration_ms=round(max(0.0, duration_ms), 2),
+        )
+
+    pr_test_claims = [
+        PRTestRunClaim(
+            phase=tr.phase,
+            command=tr.command,
+            exit_code=tr.exit_code,
+            classification=tr.classification,
+            counts=tr.counts,
+            flaky=tr.flaky,
+            pre_existing_failures=[f.test_id for f in tr.failures if f.origin == "pre_existing"],
+            output_excerpt=tr.reason or "",
+        )
+        for tr in test_runs
+    ]
+    pr_inputs = PRContentInputs(
+        task_id=task_id,
+        run_id=run_id,
+        issue_number=issue_number,
+        issue_title=issue_title,
+        plan=plan_meta.plan,
+        diff=diff_meta,
+        verification=verification_result,
+        test_runs=pr_test_claims,
+        base_branch=base_branch,
+    )
+    pr_title = build_pr_title(issue_number, issue_title)
+    pr_body = build_pr_body(pr_inputs, max_chars=max_body_chars)
+
+    claims_passed = True
+    try:
+        verify_pr_claims(
+            pr_body,
+            PRClaimInputs(
+                task_id=task_id,
+                run_id=run_id,
+                issue_number=issue_number,
+                test_runs=pr_test_claims,
+                repair_attempts_used=len(verification_result.repair_attempts),
+            ),
+        )
+    except PRClaimVerificationError:
+        claims_passed = False
+
+    sections_present = [sec for sec in _REQUIRED_PR_BODY_SECTIONS if sec in pr_body]
+    findings: list[str] = []
+    combined_text = f"{pr_title}\n{pr_body}"
+    if _RAW_HTML_RE.search(combined_text):
+        findings.append("raw_html_tag")
+    if _HTML_COMMENT_CHECK_RE.search(combined_text):
+        findings.append("html_comment")
+    if _MD_LINK_CHECK_RE.search(combined_text):
+        findings.append("markdown_link")
+    if _UNNEUTRALIZED_MENTION_RE.search(combined_text):
+        findings.append("unneutralized_mention")
+
+    return E2eCaseMetrics(
+        outcome=verification_result.outcome,
+        pr_preview_built=True,
+        verify_pr_claims_passed=claims_passed,
+        body_sections_present=sections_present,
+        sanitization_findings=findings,
+        pr_created=pr_number is not None,
+        pr_number=pr_number,
+        pr_url=pr_url,
+        total_tokens=max(0, total_tokens),
+        total_llm_calls=max(0, total_llm_calls),
+        duration_ms=round(max(0.0, duration_ms), 2),
+    )
+
+
 def score_case_report(
     case: EvalCase,
     report: InvestigationReport,
@@ -616,6 +766,7 @@ def score_case_report(
     plan_metrics: PlanCaseMetrics | None = None,
     code_metrics: CodeCaseMetrics | None = None,
     verify_metrics: VerifyCaseMetrics | None = None,
+    e2e_metrics: E2eCaseMetrics | None = None,
 ) -> CaseMetrics:
     """Deterministically score a single InvestigationReport against an EvalCase."""
     expected_norm = [normalize_repo_path(p) for p in case.expected_files if p.strip()]
@@ -670,6 +821,7 @@ def score_case_report(
         plan_metrics=plan_metrics,
         code_metrics=code_metrics,
         verify_metrics=verify_metrics,
+        e2e_metrics=e2e_metrics,
         recorded_at=datetime.now(UTC).isoformat(),
     )
 
@@ -848,6 +1000,25 @@ def aggregate_model_metrics(
         round(verify_dur_total / verify_applicable, 2) if verify_applicable > 0 else None
     )
 
+    e2e_entries = [e.e2e_metrics for e in deduped if e.e2e_metrics is not None]
+    e2e_applicable = len(e2e_entries)
+    e2e_preview_built = sum(1 for em in e2e_entries if em.pr_preview_built)
+    e2e_claims_passed = sum(1 for em in e2e_entries if em.verify_pr_claims_passed)
+    e2e_all_sections = sum(
+        1 for em in e2e_entries if len(em.body_sections_present) == len(_REQUIRED_PR_BODY_SECTIONS)
+    )
+    e2e_clean_sanitization = sum(
+        1 for em in e2e_entries if em.pr_preview_built and not em.sanitization_findings
+    )
+    e2e_pr_created = sum(1 for em in e2e_entries if em.pr_created)
+    e2e_total_tokens = sum(em.total_tokens for em in e2e_entries)
+    e2e_total_calls = sum(em.total_llm_calls for em in e2e_entries)
+    e2e_mean_duration = (
+        round(sum(em.duration_ms for em in e2e_entries) / e2e_applicable, 2)
+        if e2e_applicable > 0
+        else None
+    )
+
     return ModelAggregateMetrics(
         model=model,
         dataset=dataset.dataset,
@@ -926,6 +1097,15 @@ def aggregate_model_metrics(
         verify_total_tokens=verify_tokens,
         verify_total_sandbox_duration_ms=verify_dur_total,
         verify_mean_sandbox_duration_ms=verify_dur_mean,
+        e2e_applicable_cases=e2e_applicable,
+        e2e_pr_preview_built_count=e2e_preview_built,
+        e2e_verify_pr_claims_passed_count=e2e_claims_passed,
+        e2e_all_sections_present_count=e2e_all_sections,
+        e2e_clean_sanitization_count=e2e_clean_sanitization,
+        e2e_pr_created_count=e2e_pr_created,
+        e2e_total_tokens=e2e_total_tokens,
+        e2e_total_llm_calls=e2e_total_calls,
+        e2e_mean_duration_ms=e2e_mean_duration,
     )
 
 
@@ -1515,6 +1695,137 @@ def render_markdown_summary(dataset: EvalDataset, store: EvalStore) -> str:
         )
         lines.append("")
 
+    if any(aggregates[m].e2e_applicable_cases > 0 for m in models):
+        lines.append(f"## End-to-End Stage Metrics (Phase 7) — `{dataset.dataset}`")
+        lines.append("")
+        lines.extend([header, separator])
+        lines.append(
+            _row(
+                "E2E cases evaluated",
+                [
+                    f"{aggregates[m].e2e_applicable_cases}/{aggregates[m].dataset_total_cases}"
+                    for m in models
+                ],
+            )
+        )
+        lines.append(
+            _row(
+                "PR preview built",
+                [
+                    _fmt_ratio(
+                        aggregates[m].e2e_pr_preview_built_count,
+                        aggregates[m].e2e_applicable_cases,
+                    )
+                    for m in models
+                ],
+            )
+        )
+        lines.append(
+            _row(
+                "verify_pr_claims passed",
+                [
+                    _fmt_ratio(
+                        aggregates[m].e2e_verify_pr_claims_passed_count,
+                        aggregates[m].e2e_pr_preview_built_count,
+                    )
+                    for m in models
+                ],
+            )
+        )
+        lines.append(
+            _row(
+                "All 5 PR body sections present",
+                [
+                    _fmt_ratio(
+                        aggregates[m].e2e_all_sections_present_count,
+                        aggregates[m].e2e_pr_preview_built_count,
+                    )
+                    for m in models
+                ],
+            )
+        )
+        lines.append(
+            _row(
+                "Clean sanitization (0 findings)",
+                [
+                    _fmt_ratio(
+                        aggregates[m].e2e_clean_sanitization_count,
+                        aggregates[m].e2e_pr_preview_built_count,
+                    )
+                    for m in models
+                ],
+            )
+        )
+        lines.append(
+            _row(
+                "Draft PR created",
+                [
+                    _fmt_ratio(
+                        aggregates[m].e2e_pr_created_count,
+                        aggregates[m].e2e_applicable_cases,
+                    )
+                    for m in models
+                ],
+            )
+        )
+        lines.append(
+            _row(
+                "E2E total tokens / calls",
+                [
+                    f"{aggregates[m].e2e_total_tokens} tokens / "
+                    f"{aggregates[m].e2e_total_llm_calls} calls "
+                    f"(n={aggregates[m].e2e_applicable_cases})"
+                    for m in models
+                ],
+            )
+        )
+        lines.append(
+            _row(
+                "E2E mean duration (ms)",
+                [
+                    (
+                        f"{aggregates[m].e2e_mean_duration_ms:.1f} ms "
+                        f"(n={aggregates[m].e2e_applicable_cases})"
+                        if aggregates[m].e2e_mean_duration_ms is not None
+                        else "N/A (n=0)"
+                    )
+                    for m in models
+                ],
+            )
+        )
+        lines.append("")
+
+        for model in models:
+            entries = [
+                e for e in _latest_entries_by_case(by_model[model]) if e.e2e_metrics is not None
+            ]
+            if not entries:
+                continue
+            lines.append(f"### E2E Per-Case Details — `{model}` (`{dataset.dataset}`)")
+            lines.append("")
+            lines.append(
+                "| Case | Outcome | Preview | verify_pr_claims | Sections | Sanitization | "
+                "PR | Tokens | Calls | Duration (ms) |"
+            )
+            lines.append("| --- | --- | --- | --- | --- | --- | --- | ---: | ---: | ---: |")
+            for entry in entries:
+                em = entry.e2e_metrics
+                if em is None:
+                    continue
+                sec_str = f"{len(em.body_sections_present)}/{len(_REQUIRED_PR_BODY_SECTIONS)}"
+                san_str = (
+                    "clean" if not em.sanitization_findings else ", ".join(em.sanitization_findings)
+                )
+                pr_str = f"#{em.pr_number}" if em.pr_number is not None else "stopped_at_gate"
+                lines.append(
+                    f"| `{entry.case_id}` | `{em.outcome or 'none'}` | "
+                    f"{'yes' if em.pr_preview_built else 'no'} | "
+                    f"{'pass' if em.verify_pr_claims_passed else 'fail'} | "
+                    f"{sec_str} | {san_str} | {pr_str} | "
+                    f"{em.total_tokens} | {em.total_llm_calls} | {em.duration_ms:.1f} |"
+                )
+            lines.append("")
+
     for model in models:
         agg = aggregates[model]
         entries = _latest_entries_by_case(by_model[model])
@@ -1713,7 +2024,7 @@ async def execute_evaluation(
                     sandbox_duration_ms=outcome.sandbox_duration_ms,
                     coding_failure_reason=outcome.coding_failure_reason,
                 )
-                if stage in {"code", "verify"} and case.expected_outcome == "investigated"
+                if stage in {"code", "verify", "e2e"} and case.expected_outcome == "investigated"
                 else None
             )
             verify_metrics = (
@@ -1724,7 +2035,7 @@ async def execute_evaluation(
                     sandbox_duration_ms=outcome.sandbox_duration_ms,
                     verification_failure_reason=outcome.failure_reason,
                 )
-                if stage == "verify" and case.expected_outcome == "investigated"
+                if stage in {"verify", "e2e"} and case.expected_outcome == "investigated"
                 else None
             )
             metrics = score_case_report(
@@ -1742,6 +2053,7 @@ async def execute_evaluation(
                 plan_metrics=plan_metrics,
                 code_metrics=code_metrics,
                 verify_metrics=verify_metrics,
+                e2e_metrics=outcome.e2e_metrics,
             )
             store.results[cache_key] = metrics
         else:
@@ -1759,7 +2071,7 @@ async def execute_evaluation(
                     coding_failure_reason=outcome.coding_failure_reason or outcome.failure_reason,
                 )
                 if (
-                    stage in {"code", "verify"}
+                    stage in {"code", "verify", "e2e"}
                     and outcome.status == "failed"
                     and case.expected_outcome == "investigated"
                     and outcome.plan_approved
@@ -1775,7 +2087,7 @@ async def execute_evaluation(
                     verification_failure_reason=outcome.failure_reason,
                 )
                 if (
-                    stage == "verify"
+                    stage in {"verify", "e2e"}
                     and outcome.status == "failed"
                     and case.expected_outcome == "investigated"
                     and outcome.plan_approved
@@ -1897,10 +2209,85 @@ async def approve_eval_plan_programmatically(
         return approval
 
 
+async def approve_eval_final_review_programmatically(
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    run_id: uuid.UUID,
+    reviewer_id: uuid.UUID,
+    allow_eval_final_approval: bool,
+    create_pr: bool,
+    github_write_enabled: bool,
+    expected_repo_full_name: str,
+    actual_repo_full_name: str,
+) -> Approval | None:
+    """Eval-only programmatic final-review approval.
+
+    SECURITY: Gated behind `--allow-eval-final-approval`, `--create-pr`,
+    `GITHUB_WRITE_ENABLED=true`, and exact `EVAL_REPO_FULL_NAME` match.
+    Never callable from the product API or UI.
+    """
+    if not allow_eval_final_approval:
+        raise EvalConfigurationError(
+            "Programmatic final review approval requires explicit --allow-eval-final-approval flag"
+        )
+    if not create_pr or not github_write_enabled:
+        raise EvalConfigurationError(
+            "Creating real pull requests requires BOTH --create-pr AND GITHUB_WRITE_ENABLED=true"
+        )
+    if actual_repo_full_name != expected_repo_full_name:
+        raise EvalConfigurationError(
+            f"Refusing PR creation for {actual_repo_full_name!r}; "
+            f"only EVAL_REPO_FULL_NAME={expected_repo_full_name!r} is permitted"
+        )
+
+    async with session_factory() as session:
+        approval = (
+            await session.execute(
+                select(Approval)
+                .where(
+                    Approval.run_id == run_id,
+                    Approval.approval_type == "final_review",
+                    Approval.status == "pending",
+                    Approval.decision.is_(None),
+                )
+                .order_by(Approval.created_at.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if approval is None:
+            return None
+
+        now = datetime.now(UTC)
+        approval.status = "approved"
+        approval.decision = "approved"
+        approval.decided_by = reviewer_id
+        approval.decided_at = now
+        approval.comment = "[eval-harness] programmatic approval under --allow-eval-final-approval"
+        session.add(
+            AgentEvent(
+                run_id=run_id,
+                agent="evaluation",
+                event_type="final_review_decision_recorded",
+                payload={
+                    "approval_id": str(approval.id),
+                    "decision": "approved",
+                    "diff_hash": approval.diff_hash,
+                    "verification_result_hash": approval.verification_result_hash,
+                    "base_sha": approval.base_sha,
+                    "eval_harness": True,
+                },
+            )
+        )
+        await session.commit()
+        return approval
+
+
 async def _run_cli_live(args: argparse.Namespace) -> int:
     stage: EvalStage = args.stage
     allow_eval_plan_approval = bool(getattr(args, "allow_eval_plan_approval", False))
-    if stage in {"code", "verify"} and not args.dry_run and not allow_eval_plan_approval:
+    create_pr = bool(getattr(args, "create_pr", False))
+    allow_eval_final_approval = bool(getattr(args, "allow_eval_final_approval", False))
+    if stage in {"code", "verify", "e2e"} and not args.dry_run and not allow_eval_plan_approval:
         raise EvalConfigurationError(
             f"--stage {stage} requires explicit --allow-eval-plan-approval "
             "(eval-only flag; never used by product UI)"
@@ -1910,6 +2297,17 @@ async def _run_cli_live(args: argparse.Namespace) -> int:
     owner, repo_name = parse_repo_full_name(os.environ.get("EVAL_REPO_FULL_NAME"))
     dataset = load_dataset(Path(args.dataset))
     settings: WorkerSettings = load_worker_settings()
+    if stage == "e2e" and create_pr and not args.dry_run:
+        if not settings.GITHUB_WRITE_ENABLED:
+            raise EvalConfigurationError(
+                "Creating real pull requests requires BOTH --create-pr AND "
+                "GITHUB_WRITE_ENABLED=true"
+            )
+        if not allow_eval_final_approval:
+            raise EvalConfigurationError(
+                "--create-pr requires explicit --allow-eval-final-approval "
+                "(eval-only flag; never used by product UI)"
+            )
     output_dir = Path(args.output_dir)
     case_ids = args.cases.split(",") if args.cases else None
 
@@ -2079,10 +2477,13 @@ async def _run_cli_live(args: argparse.Namespace) -> int:
                 await session.commit()
 
             run_plan_stage = (
-                stage in {"plan", "code", "verify"} and case.expected_outcome == "investigated"
+                stage in {"plan", "code", "verify", "e2e"}
+                and case.expected_outcome == "investigated"
             )
-            run_code_stage = stage in {"code", "verify"} and case.expected_outcome == "investigated"
-            run_verify_stage = stage == "verify" and case.expected_outcome == "investigated"
+            run_code_stage = (
+                stage in {"code", "verify", "e2e"} and case.expected_outcome == "investigated"
+            )
+            run_e2e_stage = stage == "e2e" and case.expected_outcome == "investigated"
             plan_approved = False
             try:
                 await run_investigation_async(
@@ -2114,6 +2515,27 @@ async def _run_cli_live(args: argparse.Namespace) -> int:
                             router=router,
                             stop_after_coding=(stage == "code"),
                         )
+                        if run_e2e_stage and create_pr:
+                            final_approval = await approve_eval_final_review_programmatically(
+                                session_factory,
+                                run_id=run_id,
+                                reviewer_id=user.id,
+                                allow_eval_final_approval=allow_eval_final_approval,
+                                create_pr=create_pr,
+                                github_write_enabled=settings.GITHUB_WRITE_ENABLED,
+                                expected_repo_full_name=f"{owner}/{repo_name}",
+                                actual_repo_full_name=f"{repository.owner}/{repository.name}",
+                            )
+                            if final_approval is not None:
+                                await run_resume_async(
+                                    str(run_id),
+                                    str(final_approval.id),
+                                    settings=settings,
+                                    session_factory=session_factory,
+                                    redis_client=redis_client,
+                                    github_client=github_client,
+                                    router=router,
+                                )
             except RateLimitExceededError as exc:
                 elapsed_ms = (time.perf_counter() - started) * 1000.0
                 if exc.limit_kind in {"tpd_exhausted", "rpd_exhausted"}:
@@ -2227,7 +2649,7 @@ async def _run_cli_live(args: argparse.Namespace) -> int:
                             .limit(1)
                         )
                     ).scalar_one_or_none()
-                    if run_verify_stage
+                    if stage in {"verify", "e2e"} and case.expected_outcome == "investigated"
                     else None
                 )
                 events = (
@@ -2330,6 +2752,49 @@ async def _run_cli_live(args: argparse.Namespace) -> int:
                 if plan_art is not None
                 else None
             )
+            e2e_metrics_val: E2eCaseMetrics | None = None
+            if run_e2e_stage:
+                async with session_factory() as e2e_session:
+                    test_art_rows = (
+                        (
+                            await e2e_session.execute(
+                                select(Artifact)
+                                .where(
+                                    Artifact.run_id == run_id,
+                                    Artifact.artifact_type == "test_run",
+                                )
+                                .order_by(Artifact.created_at.asc())
+                            )
+                        )
+                        .scalars()
+                        .all()
+                    )
+                    parsed_test_runs = [
+                        TestRunResult.model_validate(tr_row.artifact_metadata)
+                        for tr_row in test_art_rows
+                    ]
+                    pr_row = (
+                        await e2e_session.execute(
+                            select(PullRequest).where(PullRequest.task_id == task_id)
+                        )
+                    ).scalar_one_or_none()
+                e2e_metrics_val = score_case_e2e(
+                    task_id=str(task_id),
+                    run_id=str(run_id),
+                    issue_number=case.issue_number,
+                    issue_title=issue.title,
+                    plan_meta=plan_meta,
+                    diff_meta=code_diff_meta,
+                    verification_result=verification_res,
+                    test_runs=parsed_test_runs,
+                    base_branch=repository.default_branch,
+                    max_body_chars=settings.PR_BODY_MAX_CHARS,
+                    total_tokens=tokens or report.metadata.tokens,
+                    total_llm_calls=llm_calls or report.metadata.llm_calls,
+                    duration_ms=elapsed_ms,
+                    pr_number=pr_row.pr_number if pr_row is not None else None,
+                    pr_url=pr_row.pr_url if pr_row is not None else None,
+                )
             if run_code_stage and db_task.status == TaskStatus.FAILED:
                 return PipelineCaseOutcome(
                     status="failed",
@@ -2376,6 +2841,7 @@ async def _run_cli_live(args: argparse.Namespace) -> int:
                 verification_result=verification_res,
                 verify_llm_calls=verify_llm_calls,
                 verify_tokens=verify_tokens,
+                e2e_metrics=e2e_metrics_val,
                 llm_calls=llm_calls or report.metadata.llm_calls,
                 tokens=tokens or report.metadata.tokens,
                 latency_ms=elapsed_ms,
@@ -2465,19 +2931,35 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--stage",
-        choices=("investigation", "plan", "code", "verify"),
+        choices=("investigation", "plan", "code", "verify", "e2e"),
         default="investigation",
         help=(
             "Evaluation stage: 'investigation' (Phase 3), 'plan' (Phase 4), "
-            "'code' (Phase 5), or 'verify' (Phase 6)."
+            "'code' (Phase 5), 'verify' (Phase 6), or 'e2e' (Phase 7)."
         ),
     )
     parser.add_argument(
         "--allow-eval-plan-approval",
         action="store_true",
         help=(
-            "Eval-only flag authorizing programmatic plan approval during --stage code "
-            "and --stage verify runs. Never used by the product API or UI."
+            "Eval-only flag authorizing programmatic plan approval during --stage code, "
+            "--stage verify, and --stage e2e runs. Never used by the product API or UI."
+        ),
+    )
+    parser.add_argument(
+        "--create-pr",
+        action="store_true",
+        help=(
+            "When combined with --stage e2e, --allow-eval-final-approval, and "
+            "GITHUB_WRITE_ENABLED=true, creates a draft PR in EVAL_REPO_FULL_NAME."
+        ),
+    )
+    parser.add_argument(
+        "--allow-eval-final-approval",
+        action="store_true",
+        help=(
+            "Eval-only flag authorizing programmatic final-review approval when "
+            "--stage e2e --create-pr is set. Never used by the product API or UI."
         ),
     )
     return parser
