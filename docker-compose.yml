@@ -134,7 +134,15 @@ services:
       SANDBOX_MEMORY_MB: ${SANDBOX_MEMORY_MB:-1024}
       SANDBOX_PIDS_LIMIT: ${SANDBOX_PIDS_LIMIT:-128}
       SANDBOX_COMMAND_TIMEOUT_SECONDS: ${SANDBOX_COMMAND_TIMEOUT_SECONDS:-120}
-      SANDBOX_MAX_LIFETIME_MINUTES: ${SANDBOX_MAX_LIFETIME_MINUTES:-20}
+      SANDBOX_MAX_LIFETIME_MINUTES: ${SANDBOX_MAX_LIFETIME_MINUTES:-30}
+      TEST_RELEVANT_TIMEOUT_SECONDS: ${TEST_RELEVANT_TIMEOUT_SECONDS:-120}
+      TEST_BROAD_TIMEOUT_SECONDS: ${TEST_BROAD_TIMEOUT_SECONDS:-300}
+      TEST_BROAD_MAX_TESTS: ${TEST_BROAD_MAX_TESTS:-500}
+      SANDBOX_DEPENDENCY_INSTALL_ENABLED: ${SANDBOX_DEPENDENCY_INSTALL_ENABLED:-false}
+      SANDBOX_DEPS_NETWORK: ${SANDBOX_DEPS_NETWORK:-dep_egress_internal}
+      SANDBOX_EGRESS_PROXY_URL: ${SANDBOX_EGRESS_PROXY_URL:-http://egress-proxy:3128}
+      SANDBOX_DEPS_MAX_MB: ${SANDBOX_DEPS_MAX_MB:-256}
+      SANDBOX_DEPS_INSTALL_TIMEOUT_SECONDS: ${SANDBOX_DEPS_INSTALL_TIMEOUT_SECONDS:-120}
       SANDBOX_MAX_WORKSPACE_MB: ${SANDBOX_MAX_WORKSPACE_MB:-500}
       SANDBOX_MAX_CONCURRENT: ${SANDBOX_MAX_CONCURRENT:-2}
       SANDBOX_OUTPUT_MAX_KB: ${SANDBOX_OUTPUT_MAX_KB:-64}
@@ -255,6 +263,10 @@ services:
       CODING_MAX_DIFF_LINES: ${CODING_MAX_DIFF_LINES:-500}
       CODING_MAX_DIFF_BYTES: ${CODING_MAX_DIFF_BYTES:-65536}
       NODE_TOKEN_BUDGET_GENERATE_EDITS: ${NODE_TOKEN_BUDGET_GENERATE_EDITS:-9000}
+      SANDBOX_DEPENDENCY_INSTALL_ENABLED: ${SANDBOX_DEPENDENCY_INSTALL_ENABLED:-false}
+      TEST_RELEVANT_TIMEOUT_SECONDS: ${TEST_RELEVANT_TIMEOUT_SECONDS:-120}
+      TEST_BROAD_TIMEOUT_SECONDS: ${TEST_BROAD_TIMEOUT_SECONDS:-300}
+      TEST_BROAD_MAX_TESTS: ${TEST_BROAD_MAX_TESTS:-500}
     depends_on:
       postgres:
         condition: service_healthy
@@ -304,6 +316,36 @@ services:
       redis:
         condition: service_healthy
 
+  egress-proxy:
+    build:
+      context: .
+      dockerfile: infra/docker/egress-proxy.Dockerfile
+    restart: unless-stopped
+    privileged: false
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    networks:
+      - default
+      - dep_egress_internal
+    environment:
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      EGRESS_PROXY_PORT: 3128
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import socket; s=socket.create_connection(('127.0.0.1',3128),timeout=2); s.close()",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+
 volumes:
   postgres_data:
   sandbox_workspace:
@@ -312,6 +354,10 @@ volumes:
 networks:
   sandbox_internal:
     driver: bridge
+  dep_egress_internal:
+    name: dep_egress_internal
+    driver: bridge
+    internal: true
 
 secrets:
   github_app_private_key:
