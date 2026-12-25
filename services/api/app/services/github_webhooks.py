@@ -14,7 +14,9 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import (
+    AgentEvent,
     GitHubInstallation,
+    PullRequest,
     Repository,
     WebhookDelivery,
     WebhookDeliveryStatus,
@@ -116,6 +118,106 @@ def _apply_installation_payload(
         installation.permissions = {
             str(k): str(v) for k, v in permissions.items() if isinstance(k, str)
         }
+
+
+_TRACKED_PR_ACTIONS = frozenset(
+    {
+        "opened",
+        "closed",
+        "reopened",
+        "ready_for_review",
+        "converted_to_draft",
+        "synchronize",
+    }
+)
+
+
+def _parse_iso_datetime(value: object) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    normalized = value.strip()
+    if normalized.endswith("Z"):
+        normalized = f"{normalized[:-1]}+00:00"
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=UTC)
+    return parsed
+
+
+async def _handle_pull_request_event(
+    session: AsyncSession,
+    payload: dict[str, Any],
+    *,
+    action: str | None,
+    now: datetime,
+) -> WebhookDeliveryStatus:
+    """Update tracked PullRequest state from GitHub pull_request webhooks."""
+    if action not in _TRACKED_PR_ACTIONS:
+        return WebhookDeliveryStatus.IGNORED
+
+    pr_payload = payload.get("pull_request")
+    repo_payload = payload.get("repository")
+    if not isinstance(pr_payload, dict) or not isinstance(repo_payload, dict):
+        return WebhookDeliveryStatus.IGNORED
+
+    pr_number = pr_payload.get("number")
+    if not isinstance(pr_number, int) or isinstance(pr_number, bool):
+        return WebhookDeliveryStatus.IGNORED
+
+    github_repo_id = repo_payload.get("id")
+    full_name = repo_payload.get("full_name")
+
+    stmt = (
+        select(PullRequest)
+        .join(Repository, PullRequest.repository_id == Repository.id)
+        .where(PullRequest.pr_number == pr_number)
+    )
+    if isinstance(github_repo_id, int) and not isinstance(github_repo_id, bool):
+        stmt = stmt.where(Repository.github_repo_id == github_repo_id)
+    elif isinstance(full_name, str) and "/" in full_name:
+        owner, name = full_name.split("/", 1)
+        stmt = stmt.where(Repository.owner == owner, Repository.name == name)
+    else:
+        return WebhookDeliveryStatus.IGNORED
+
+    pr_row = (await session.execute(stmt)).scalar_one_or_none()
+    if pr_row is None:
+        return WebhookDeliveryStatus.IGNORED
+
+    if action in {"opened", "reopened"}:
+        pr_row.pr_state = "draft" if bool(pr_payload.get("draft")) else "open"
+    elif action == "ready_for_review":
+        pr_row.pr_state = "open"
+    elif action == "converted_to_draft":
+        pr_row.pr_state = "draft"
+    elif action == "closed":
+        if pr_payload.get("merged") is True:
+            pr_row.pr_state = "merged"
+            pr_row.merged_at = _parse_iso_datetime(pr_payload.get("merged_at")) or now
+        else:
+            pr_row.pr_state = "closed"
+    elif action == "synchronize":
+        pr_row.head_modified_externally = True
+
+    pr_row.updated_at = now
+    session.add(
+        AgentEvent(
+            run_id=pr_row.run_id,
+            agent="webhook",
+            event_type=f"pull_request.{action}",
+            payload={
+                "pr_number": pr_number,
+                "action": action,
+                "pr_state": pr_row.pr_state,
+                "head_modified_externally": pr_row.head_modified_externally,
+                "merged_at": pr_row.merged_at.isoformat() if pr_row.merged_at else None,
+            },
+        )
+    )
+    return WebhookDeliveryStatus.PROCESSED
 
 
 async def _handle_installation_event(
@@ -268,6 +370,13 @@ async def process_github_webhook(
                     github_client,
                     payload,
                     action=action,
+                )
+            elif event == "pull_request":
+                outcome = await _handle_pull_request_event(
+                    session,
+                    payload,
+                    action=action,
+                    now=now,
                 )
             else:
                 outcome = WebhookDeliveryStatus.IGNORED

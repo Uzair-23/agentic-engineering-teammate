@@ -4,25 +4,34 @@ import Link from "next/link";
 import { useParams } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CodingReviewSection } from "@/components/coding-review-section";
+import { FinalReviewSection } from "@/components/final-review-section";
 import { PlanReviewSection } from "@/components/plan-review-section";
 import { StatusBadge } from "@/components/status-badge";
 import { VerificationSection } from "@/components/verification-section";
 import {
   ApiError,
   cancelTask,
+  decideFinalReview,
   decideTaskPlan,
+  getFinalReview,
   getTask,
   getTaskDiff,
   getTaskInvestigation,
   getTaskPlan,
+  getTaskPullRequest,
   getTaskVerification,
   listTaskEvents,
   listTaskExecutions,
+  refreshTaskPullRequest,
+  retryTaskPullRequest,
   type AgentEvent,
+  type ApiFinalReviewDecision,
   type ApiPlanDecision,
   type CodeEvidence,
+  type FinalReviewRead,
   type InvestigationReport,
   type PlanVersionRead,
+  type PullRequestRead,
   type Task,
   type TaskDiffRead,
   type TaskPlanRead,
@@ -574,6 +583,22 @@ function TaskDetailContent({ taskId }: { taskId: string }) {
   const [verificationChecked, setVerificationChecked] =
     useState<boolean>(false);
 
+  const [finalReview, setFinalReview] = useState<FinalReviewRead | null>(null);
+  const [finalReviewLoading, setFinalReviewLoading] = useState<boolean>(false);
+  const [finalReviewError, setFinalReviewError] = useState<string | null>(null);
+  const [submittingFinalDecision, setSubmittingFinalDecision] =
+    useState<ApiFinalReviewDecision | null>(null);
+  const [finalDecisionError, setFinalDecisionError] = useState<string | null>(
+    null,
+  );
+
+  const [pullRequest, setPullRequest] = useState<PullRequestRead | null>(null);
+  const [pullRequestLoading, setPullRequestLoading] = useState<boolean>(false);
+  const [pullRequestError, setPullRequestError] = useState<string | null>(null);
+  const [refreshingPr, setRefreshingPr] = useState<boolean>(false);
+  const [retryingPr, setRetryingPr] = useState<boolean>(false);
+  const [prActionError, setPrActionError] = useState<string | null>(null);
+
   const [isCancelling, setIsCancelling] = useState<boolean>(false);
   const [cancelError, setCancelError] = useState<string | null>(null);
   const [refreshNonce, setRefreshNonce] = useState<number>(0);
@@ -681,6 +706,62 @@ function TaskDetailContent({ taskId }: { taskId: string }) {
     setExecutionsLoading(false);
   }, []);
 
+  const fetchFinalReview = useCallback(async (id: string) => {
+    setFinalReviewLoading(true);
+    setFinalReviewError(null);
+    try {
+      const data = await getFinalReview(id);
+      if (!mountedRef.current) {
+        return;
+      }
+      setFinalReview(data);
+    } catch (err) {
+      if (!mountedRef.current) {
+        return;
+      }
+      if (err instanceof ApiError && err.status === 404) {
+        setFinalReview(null);
+      } else {
+        setFinalReviewError(
+          err instanceof Error ? err.message : "Failed to load final review",
+        );
+      }
+    } finally {
+      if (mountedRef.current) {
+        setFinalReviewLoading(false);
+      }
+    }
+  }, []);
+
+  const fetchPullRequest = useCallback(async (id: string) => {
+    setPullRequestLoading(true);
+    setPullRequestError(null);
+    try {
+      const data = await getTaskPullRequest(id);
+      if (!mountedRef.current) {
+        return;
+      }
+      setPullRequest(data);
+    } catch (err) {
+      if (!mountedRef.current) {
+        return;
+      }
+      if (err instanceof ApiError && err.status === 404) {
+        setPullRequest(null);
+      } else {
+        setPullRequestError(
+          err instanceof Error
+            ? err.message
+            : "Failed to load pull request status",
+        );
+      }
+    } finally {
+      if (mountedRef.current) {
+        setPullRequestLoading(false);
+      }
+    }
+  }, []);
+
   const fetchInvestigation = useCallback(async (id: string) => {
     setReportLoading(true);
     setReportError(null);
@@ -773,6 +854,18 @@ function TaskDetailContent({ taskId }: { taskId: string }) {
           void fetchVerification(taskId);
         }
 
+        if (taskData.status === "AWAITING_HUMAN_REVIEW") {
+          void fetchFinalReview(taskId);
+        }
+
+        if (
+          taskData.status === "CREATING_PR" ||
+          taskData.status === "COMPLETED" ||
+          taskData.status === "FAILED"
+        ) {
+          void fetchPullRequest(taskId);
+        }
+
         const nextInterval = getPollIntervalMs(taskData);
         if (nextInterval !== null) {
           setNextPollDelayMs(nextInterval);
@@ -821,7 +914,107 @@ function TaskDetailContent({ taskId }: { taskId: string }) {
         timerRef.current = null;
       }
     };
-  }, [taskId, refreshNonce, fetchInvestigation, fetchPlan, fetchCodingOutputs, fetchVerification]);
+  }, [
+    taskId,
+    refreshNonce,
+    fetchInvestigation,
+    fetchPlan,
+    fetchCodingOutputs,
+    fetchVerification,
+    fetchFinalReview,
+    fetchPullRequest,
+  ]);
+
+  async function handleFinalReviewDecision(
+    decision: ApiFinalReviewDecision,
+    review: FinalReviewRead,
+    comment: string | null,
+  ) {
+    if (!task || submittingFinalDecision !== null) {
+      return;
+    }
+    setSubmittingFinalDecision(decision);
+    setFinalDecisionError(null);
+    try {
+      await decideFinalReview(task.id, {
+        decision,
+        diff_hash: review.diff_hash,
+        verification_hash: review.verification_hash,
+        base_sha: review.base_sha,
+        comment,
+      });
+      if (!mountedRef.current) {
+        return;
+      }
+      handleManualRefresh();
+    } catch (err) {
+      if (!mountedRef.current) {
+        return;
+      }
+      setFinalDecisionError(
+        err instanceof Error ? err.message : "Failed to submit final review decision",
+      );
+    } finally {
+      if (mountedRef.current) {
+        setSubmittingFinalDecision(null);
+      }
+    }
+  }
+
+  async function handleRefreshPullRequest() {
+    if (!task || refreshingPr) {
+      return;
+    }
+    setRefreshingPr(true);
+    setPrActionError(null);
+    try {
+      const updated = await refreshTaskPullRequest(task.id);
+      if (!mountedRef.current) {
+        return;
+      }
+      setPullRequest(updated);
+    } catch (err) {
+      if (!mountedRef.current) {
+        return;
+      }
+      setPrActionError(
+        err instanceof Error ? err.message : "Failed to refresh pull request",
+      );
+    } finally {
+      if (mountedRef.current) {
+        setRefreshingPr(false);
+      }
+    }
+  }
+
+  async function handleRetryPullRequest() {
+    if (!task || retryingPr) {
+      return;
+    }
+    setRetryingPr(true);
+    setPrActionError(null);
+    try {
+      const res = await retryTaskPullRequest(task.id);
+      if (!mountedRef.current) {
+        return;
+      }
+      if (res.pull_request) {
+        setPullRequest(res.pull_request);
+      }
+      handleManualRefresh();
+    } catch (err) {
+      if (!mountedRef.current) {
+        return;
+      }
+      setPrActionError(
+        err instanceof Error ? err.message : "Failed to retry pull request publish",
+      );
+    } finally {
+      if (mountedRef.current) {
+        setRetryingPr(false);
+      }
+    }
+  }
 
   async function handleCancel() {
     if (!task || isCancelling) {
@@ -1015,6 +1208,12 @@ function TaskDetailContent({ taskId }: { taskId: string }) {
               Polling stopped ({formatStageLabel(task.current_stage ?? task.status)})
             </span>
           )}
+          <Link
+            href={`/tasks/${encodeURIComponent(task.id)}/report`}
+            className="rounded border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800"
+          >
+            View report
+          </Link>
           <button
             type="button"
             onClick={handleManualRefresh}
@@ -1142,6 +1341,25 @@ function TaskDetailContent({ taskId }: { taskId: string }) {
           </div>
         )}
       </section>
+
+      <FinalReviewSection
+        task={task}
+        finalReview={finalReview}
+        finalReviewLoading={finalReviewLoading}
+        finalReviewError={finalReviewError}
+        pullRequest={pullRequest}
+        pullRequestLoading={pullRequestLoading}
+        pullRequestError={pullRequestError}
+        submittingDecision={submittingFinalDecision}
+        decisionError={finalDecisionError}
+        refreshingPr={refreshingPr}
+        retryingPr={retryingPr}
+        prActionError={prActionError}
+        onRetryLoadFinalReview={() => void fetchFinalReview(task.id)}
+        onSubmitDecision={handleFinalReviewDecision}
+        onRefreshPullRequest={handleRefreshPullRequest}
+        onRetryPullRequest={handleRetryPullRequest}
+      />
 
       <PlanReviewSection
         task={task}

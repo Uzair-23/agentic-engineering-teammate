@@ -4,12 +4,15 @@ from datetime import datetime
 from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import AnyHttpUrl, BaseModel, ConfigDict, EmailStr, Field
+from pydantic import AliasChoices, AnyHttpUrl, BaseModel, ConfigDict, EmailStr, Field
 from shared_schemas import (
+    CodeDiffArtifactMetadata,
     CodeDiffFileStat,
     ImplementationPlan,
+    InvestigationReport,
     PlanValidationResult,
     StaticCheckReport,
+    TestRunResult,
     VerificationOutcome,
     VerificationResult,
 )
@@ -350,13 +353,44 @@ StoredFinalReviewDecision = Literal["approved", "rejected"]
 class FinalReviewDecisionRequest(BaseModel):
     """Human decision payload submitted for final review / PR authorization."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
     decision: ApiFinalReviewDecision
     diff_hash: str = Field(min_length=1)
-    verification_result_hash: str = Field(min_length=1)
-    base_sha: str = Field(min_length=1)
+    verification_result_hash: str = Field(
+        min_length=1,
+        validation_alias=AliasChoices("verification_result_hash", "verification_hash"),
+    )
+    base_sha: str | None = Field(default=None, min_length=1)
     comment: str | None = None
+
+
+class PRPreviewRead(BaseModel):
+    """Deterministic GitHub PR preview generated from stored artifacts."""
+
+    title: str
+    body: str
+    branch_name: str
+    base_branch: str
+    repository_full_name: str
+
+
+class FinalReviewRead(BaseModel):
+    """Final human review payload with verdict, PR preview, warnings, and hashes."""
+
+    task_id: UUID
+    run_id: UUID
+    verdict: VerificationOutcome
+    reasons: list[str] = Field(default_factory=list)
+    pr_preview: PRPreviewRead
+    publish_warnings: list[str] = Field(default_factory=list)
+    diff_hash: str
+    verification_hash: str
+    verification_result_hash: str
+    base_sha: str
+    expires_at: datetime | None = None
+    github_write_enabled: bool = False
+    approval: PlanApprovalSummary | None = None
 
 
 class FinalReviewDecisionResponse(BaseModel):
@@ -400,6 +434,8 @@ class PullRequestRead(BaseModel):
     last_error: str | None = None
     attempts: int
     head_modified_externally: bool
+    merged_at: datetime | None = None
+    base_behind_by: int | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -412,3 +448,41 @@ class PullRequestRetryResponse(BaseModel):
     status: TaskStatus
     current_stage: str | None = None
     enqueued: bool = True
+    pull_request: PullRequestRead | None = None
+
+
+class ReportPlanSummary(BaseModel):
+    """Approved or latest plan summary for the consolidated final report."""
+
+    version: int
+    plan: ImplementationPlan
+    approved_by_id: UUID | None = None
+    approved_by_login: str | None = None
+    approved_at: datetime | None = None
+    approval_comment: str | None = None
+
+
+class ReportTotals(BaseModel):
+    """Token and duration totals across task runs."""
+
+    total_tokens: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    reasoning_tokens: int = 0
+    duration_seconds: float | None = None
+
+
+class TaskFinalReportRead(BaseModel):
+    """Consolidated final report across issue, investigation, plan, verification, and PR."""
+
+    task: TaskRead
+    repository: RepositoryRead
+    investigation: InvestigationReport | None = None
+    plan: ReportPlanSummary | None = None
+    changes: CodeDiffArtifactMetadata | None = None
+    test_runs: list[TestRunResult] = Field(default_factory=list)
+    verification: VerificationResult | None = None
+    pull_request: PullRequestRead | None = None
+    totals: ReportTotals
+    failures: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)

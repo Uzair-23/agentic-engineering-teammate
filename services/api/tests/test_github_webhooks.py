@@ -680,3 +680,228 @@ async def test_webhook_crash_does_not_persist_unprocessed_delivery_and_sync_erro
             await app.state.github_client.aclose()
         await app.state.redis_client.aclose()
         await app.state.db_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_pull_request_webhooks_update_tracked_prs_and_ignore_untracked(
+    tmp_path: Path,
+    webhook_db_session: AsyncSession,
+) -> None:
+    from app.models import (
+        AgentEvent,
+        PullRequest,
+        Task,
+        TaskRun,
+        TaskStatus,
+        User,
+    )
+
+    user = User(email=f"pr-webhook-{uuid.uuid4().hex[:8]}@example.com")
+    webhook_db_session.add(user)
+    await webhook_db_session.flush()
+
+    gh_inst_id = 778801
+    inst = GitHubInstallation(
+        installation_id=gh_inst_id,
+        account_login="octo-pr-org",
+        account_type="Organization",
+        user_id=user.id,
+    )
+    webhook_db_session.add(inst)
+    await webhook_db_session.flush()
+
+    gh_repo_id = 556601
+    repo = Repository(
+        installation_id=inst.id,
+        github_repo_id=gh_repo_id,
+        owner="octo-pr-org",
+        name="demo-repo",
+        default_branch="main",
+        is_active=True,
+    )
+    webhook_db_session.add(repo)
+    await webhook_db_session.flush()
+
+    task = Task(
+        repository_id=repo.id,
+        created_by=user.id,
+        issue_number=14,
+        issue_title="Webhook tracked PR",
+        issue_url="https://github.com/octo-pr-org/demo-repo/issues/14",
+        status=TaskStatus.COMPLETED,
+        current_stage="pr_created",
+        idempotency_key=f"idem-{uuid.uuid4().hex}",
+    )
+    webhook_db_session.add(task)
+    await webhook_db_session.flush()
+
+    run = TaskRun(task_id=task.id, status=TaskStatus.COMPLETED)
+    webhook_db_session.add(run)
+    await webhook_db_session.flush()
+
+    pr = PullRequest(
+        task_id=task.id,
+        run_id=run.id,
+        repository_id=repo.id,
+        branch_name="agent/issue-14",
+        base_sha="a" * 40,
+        base_branch="main",
+        commit_sha="b" * 40,
+        tree_sha="c" * 40,
+        pr_number=42,
+        pr_node_id="PR_kwDO42",
+        pr_url="https://github.com/octo-pr-org/demo-repo/pull/42",
+        pr_state="draft",
+        publish_state="PR_CREATED",
+    )
+    webhook_db_session.add(pr)
+    await webhook_db_session.flush()
+
+    mock_gh = MockWebhookGitHubClient()
+    app = _build_webhook_app(tmp_path, webhook_db_session, mock_gh)
+    transport = httpx.ASGITransport(app=app)
+
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            # 1. Untracked PR number is ignored
+            untracked_res = await _post_signed(
+                client,
+                event="pull_request",
+                delivery_id=f"pr-untracked-{uuid.uuid4().hex}",
+                payload={
+                    "action": "opened",
+                    "repository": {"id": gh_repo_id, "full_name": "octo-pr-org/demo-repo"},
+                    "pull_request": {"number": 999, "draft": False, "merged": False},
+                },
+            )
+            assert untracked_res.status_code == 200
+            assert untracked_res.json()["status"] == "ignored"
+
+            # 2. Unsupported PR action (e.g. labeled) on tracked PR is ignored
+            labeled_res = await _post_signed(
+                client,
+                event="pull_request",
+                delivery_id=f"pr-labeled-{uuid.uuid4().hex}",
+                payload={
+                    "action": "labeled",
+                    "repository": {"id": gh_repo_id, "full_name": "octo-pr-org/demo-repo"},
+                    "pull_request": {"number": 42, "draft": True, "merged": False},
+                },
+            )
+            assert labeled_res.status_code == 200
+            assert labeled_res.json()["status"] == "ignored"
+
+            # 3. ready_for_review -> open
+            ready_res = await _post_signed(
+                client,
+                event="pull_request",
+                delivery_id=f"pr-ready-{uuid.uuid4().hex}",
+                payload={
+                    "action": "ready_for_review",
+                    "repository": {"id": gh_repo_id, "full_name": "octo-pr-org/demo-repo"},
+                    "pull_request": {"number": 42, "draft": False, "merged": False},
+                },
+            )
+            assert ready_res.status_code == 200
+            assert ready_res.json()["status"] == "processed"
+            await webhook_db_session.refresh(pr)
+            assert pr.pr_state == "open"
+
+            # 4. converted_to_draft -> draft
+            draft_res = await _post_signed(
+                client,
+                event="pull_request",
+                delivery_id=f"pr-draft-{uuid.uuid4().hex}",
+                payload={
+                    "action": "converted_to_draft",
+                    "repository": {"id": gh_repo_id, "full_name": "octo-pr-org/demo-repo"},
+                    "pull_request": {"number": 42, "draft": True, "merged": False},
+                },
+            )
+            assert draft_res.status_code == 200
+            await webhook_db_session.refresh(pr)
+            assert pr.pr_state == "draft"
+
+            # 5. synchronize -> head_modified_externally = True
+            sync_res = await _post_signed(
+                client,
+                event="pull_request",
+                delivery_id=f"pr-sync-{uuid.uuid4().hex}",
+                payload={
+                    "action": "synchronize",
+                    "repository": {"id": gh_repo_id, "full_name": "octo-pr-org/demo-repo"},
+                    "pull_request": {"number": 42, "draft": True, "merged": False},
+                },
+            )
+            assert sync_res.status_code == 200
+            await webhook_db_session.refresh(pr)
+            assert pr.head_modified_externally is True
+
+            # 6. closed (merged=False) -> closed, merged_at still None
+            closed_res = await _post_signed(
+                client,
+                event="pull_request",
+                delivery_id=f"pr-closed-{uuid.uuid4().hex}",
+                payload={
+                    "action": "closed",
+                    "repository": {"id": gh_repo_id, "full_name": "octo-pr-org/demo-repo"},
+                    "pull_request": {"number": 42, "draft": True, "merged": False},
+                },
+            )
+            assert closed_res.status_code == 200
+            await webhook_db_session.refresh(pr)
+            assert pr.pr_state == "closed"
+            assert pr.merged_at is None
+
+            # 7. reopened (draft=False) -> open
+            reopen_res = await _post_signed(
+                client,
+                event="pull_request",
+                delivery_id=f"pr-reopen-{uuid.uuid4().hex}",
+                payload={
+                    "action": "reopened",
+                    "repository": {"id": gh_repo_id, "full_name": "octo-pr-org/demo-repo"},
+                    "pull_request": {"number": 42, "draft": False, "merged": False},
+                },
+            )
+            assert reopen_res.status_code == 200
+            await webhook_db_session.refresh(pr)
+            assert pr.pr_state == "open"
+
+            # 8. closed (merged=True) -> merged + merged_at set
+            merged_res = await _post_signed(
+                client,
+                event="pull_request",
+                delivery_id=f"pr-merged-{uuid.uuid4().hex}",
+                payload={
+                    "action": "closed",
+                    "repository": {"id": gh_repo_id, "full_name": "octo-pr-org/demo-repo"},
+                    "pull_request": {
+                        "number": 42,
+                        "draft": False,
+                        "merged": True,
+                        "merged_at": "2026-12-25T20:15:00Z",
+                    },
+                },
+            )
+            assert merged_res.status_code == 200
+            await webhook_db_session.refresh(pr)
+            assert pr.pr_state == "merged"
+            assert pr.merged_at is not None
+            assert pr.merged_at.year == 2026
+
+        events = (
+            (
+                await webhook_db_session.execute(
+                    select(AgentEvent).where(AgentEvent.run_id == run.id),
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert len(events) == 6
+    finally:
+        if app.state.github_client is not None:
+            await app.state.github_client.aclose()
+        await app.state.redis_client.aclose()
+        await app.state.db_engine.dispose()

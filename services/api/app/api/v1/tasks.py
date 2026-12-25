@@ -25,8 +25,14 @@ from shared_schemas import (
     CodeDiffFileStat,
     InvestigationReport,
     PlanArtifactMetadata,
+    PRCompareSummary,
+    PRContentInputs,
+    PRTestRunClaim,
     StaticCheckReport,
+    TestRunResult,
     VerificationResult,
+    build_pr_body,
+    build_pr_title,
     compute_canonical_hash,
 )
 from sqlalchemy import func, select, update
@@ -52,23 +58,30 @@ from app.models import (
     TaskRun,
     TaskStatus,
     ToolExecution,
+    User,
 )
 from app.schemas import (
     EventRead,
     FinalReviewDecisionRequest,
     FinalReviewDecisionResponse,
+    FinalReviewRead,
     PaginatedResponse,
     PlanApprovalSummary,
     PlanDecisionRequest,
     PlanDecisionResponse,
     PlanVersionRead,
+    PRPreviewRead,
     PullRequestRead,
     PullRequestRetryResponse,
+    ReportPlanSummary,
+    ReportTotals,
+    RepositoryRead,
     StoredFinalReviewDecision,
     StoredPlanDecision,
     TaskCodingSummary,
     TaskCreate,
     TaskDiffRead,
+    TaskFinalReportRead,
     TaskPlanRead,
     TaskRead,
     TaskRunSummary,
@@ -1550,6 +1563,263 @@ def _to_final_review_response(
     )
 
 
+def _build_pr_test_claims(
+    test_runs: list[TestRunResult],
+) -> list[PRTestRunClaim]:
+    return [
+        PRTestRunClaim(
+            phase=tr.phase,
+            command=tr.command,
+            exit_code=tr.exit_code,
+            classification=tr.classification,
+            counts=tr.counts,
+            flaky=tr.flaky,
+            pre_existing_failures=[
+                failure.test_id for failure in tr.failures if failure.origin == "pre_existing"
+            ],
+            output_excerpt=tr.reason or "",
+        )
+        for tr in test_runs
+    ]
+
+
+async def _load_run_test_results(
+    session: DbSession,
+    run_id: UUID,
+    ver_result: VerificationResult | None,
+) -> list[TestRunResult]:
+    rows = (
+        (
+            await session.execute(
+                select(Artifact)
+                .where(
+                    Artifact.run_id == run_id,
+                    Artifact.artifact_type == "test_run",
+                )
+                .order_by(Artifact.created_at.asc(), Artifact.id.asc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+    results: list[TestRunResult] = []
+    for row in rows:
+        try:
+            results.append(TestRunResult.model_validate(row.artifact_metadata))
+        except ValidationError:
+            continue
+    if results:
+        return results
+    if ver_result is not None:
+        for item in ver_result.test_runs:
+            try:
+                results.append(TestRunResult.model_validate(item))
+            except ValidationError:
+                continue
+    return results
+
+
+@router.get("/{task_id}/final-review", response_model=FinalReviewRead)
+async def get_task_final_review(
+    task_id: UUID,
+    current_user: CurrentUser,
+    session: DbSession,
+    settings: AppSettings,
+    github_client: OptionalGitHubAppClient,
+) -> FinalReviewRead:
+    """Return final-review verdict, deterministic PR preview, warnings, and hashes."""
+    task = await _get_owned_task(session, task_id, current_user.id)
+
+    ver_artifact = (
+        await session.execute(
+            select(Artifact)
+            .join(TaskRun, Artifact.run_id == TaskRun.id)
+            .where(
+                TaskRun.task_id == task_id,
+                Artifact.artifact_type == "verification_result",
+            )
+            .order_by(Artifact.created_at.desc(), Artifact.id.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if ver_artifact is None:
+        _typed_error(
+            status.HTTP_404_NOT_FOUND,
+            "verification_not_found",
+            "Verification result not found",
+        )
+
+    diff_artifact = (
+        await session.execute(
+            select(Artifact)
+            .where(
+                Artifact.run_id == ver_artifact.run_id,
+                Artifact.artifact_type == "code_diff",
+            )
+            .order_by(Artifact.created_at.desc(), Artifact.id.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if diff_artifact is None:
+        _typed_error(
+            status.HTTP_404_NOT_FOUND,
+            "diff_not_found",
+            "Code diff artifact not found",
+        )
+
+    plan_artifact = (
+        await session.execute(
+            select(Artifact)
+            .join(TaskRun, Artifact.run_id == TaskRun.id)
+            .where(
+                TaskRun.task_id == task_id,
+                Artifact.artifact_type == "implementation_plan",
+            )
+            .order_by(Artifact.created_at.desc(), Artifact.id.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if plan_artifact is None:
+        _typed_error(
+            status.HTTP_404_NOT_FOUND,
+            "plan_not_found",
+            "Implementation plan not found",
+        )
+
+    try:
+        ver_result = VerificationResult.model_validate(ver_artifact.artifact_metadata)
+        diff_meta = CodeDiffArtifactMetadata.model_validate(diff_artifact.artifact_metadata)
+        plan_meta = PlanArtifactMetadata.model_validate(plan_artifact.artifact_metadata)
+    except ValidationError:
+        _typed_error(
+            status.HTTP_500_INTERNAL_SERVER_ERROR,
+            "invalid_verification_artifact",
+            "Stored verification, diff, or plan artifact failed schema validation",
+        )
+
+    repo = (
+        await session.execute(select(Repository).where(Repository.id == task.repository_id))
+    ).scalar_one()
+    installation = (
+        await session.execute(
+            select(GitHubInstallation).where(GitHubInstallation.id == repo.installation_id)
+        )
+    ).scalar_one()
+
+    pr_row = (
+        await session.execute(select(PullRequest).where(PullRequest.task_id == task_id))
+    ).scalar_one_or_none()
+    approval = (
+        await session.execute(
+            select(Approval)
+            .where(
+                Approval.run_id == ver_artifact.run_id,
+                Approval.approval_type == "final_review",
+            )
+            .order_by(Approval.created_at.desc(), Approval.id.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+
+    publish_warnings: list[str] = []
+    compare_summary: PRCompareSummary | None = None
+    if (
+        github_client is not None
+        and installation.suspended_at is None
+        and installation.deleted_at is None
+    ):
+        try:
+            cmp_res = await github_client.compare_commits(
+                installation.installation_id,
+                repo.owner,
+                repo.name,
+                base=diff_meta.base_sha,
+                head=repo.default_branch,
+            )
+            changed_ours = {f.path for f in diff_meta.files}
+            overlapping = sorted(changed_ours.intersection(cmp_res.files))
+            compare_summary = PRCompareSummary(
+                status=cmp_res.status,
+                ahead_by=cmp_res.ahead_by,
+                behind_by=cmp_res.behind_by,
+                overlapping_files=overlapping,
+            )
+            if cmp_res.status in {"ahead", "diverged"}:
+                publish_warnings.append(
+                    f"Base commit {diff_meta.base_sha[:7]} is {cmp_res.status} relative to "
+                    f"{repo.default_branch} and may not be publishable."
+                )
+            elif cmp_res.behind_by > 0:
+                publish_warnings.append(
+                    f"Default branch {repo.default_branch} has advanced by {cmp_res.behind_by} "
+                    "commit(s) since investigation."
+                )
+            if overlapping:
+                publish_warnings.append(
+                    f"Default branch also modified {len(overlapping)} overlapping file(s): "
+                    + ", ".join(overlapping[:5])
+                )
+        except GitHubClientError:
+            publish_warnings.append(
+                "Could not verify default branch status from GitHub for live publish warnings."
+            )
+
+    if ver_result.review_report is not None and ver_result.review_report.review_incomplete:
+        publish_warnings.append(
+            "Automated diff review was incomplete; inspect the diff carefully before publishing."
+        )
+    if not settings.GITHUB_WRITE_ENABLED:
+        publish_warnings.append(
+            "GitHub writes are disabled (GITHUB_WRITE_ENABLED=false); draft PR creation is blocked."
+        )
+
+    test_results = await _load_run_test_results(session, ver_artifact.run_id, ver_result)
+    pr_inputs = PRContentInputs(
+        task_id=str(task.id),
+        run_id=str(ver_artifact.run_id),
+        issue_number=task.issue_number,
+        issue_title=task.issue_title or "",
+        plan=plan_meta.plan,
+        diff=diff_meta,
+        verification=ver_result,
+        test_runs=_build_pr_test_claims(test_results),
+        base_branch=repo.default_branch,
+        compare=compare_summary,
+    )
+    pr_title = build_pr_title(task.issue_number, task.issue_title)
+    pr_body = build_pr_body(pr_inputs, max_chars=settings.PR_BODY_MAX_CHARS)
+    branch_name = (
+        pr_row.branch_name
+        if pr_row is not None
+        else f"{settings.PR_BRANCH_PREFIX}issue-{task.issue_number}-{str(task.id)[:8]}"
+    )
+
+    ver_hash = compute_canonical_hash(ver_result)
+    diff_hash = _compute_diff_artifact_hash(diff_meta)
+
+    return FinalReviewRead(
+        task_id=task.id,
+        run_id=ver_artifact.run_id,
+        verdict=ver_result.outcome,
+        reasons=list(ver_result.reasons),
+        pr_preview=PRPreviewRead(
+            title=pr_title,
+            body=pr_body,
+            branch_name=branch_name,
+            base_branch=repo.default_branch,
+            repository_full_name=f"{repo.owner}/{repo.name}",
+        ),
+        publish_warnings=publish_warnings,
+        diff_hash=diff_hash,
+        verification_hash=ver_hash,
+        verification_result_hash=ver_hash,
+        base_sha=diff_meta.base_sha,
+        expires_at=approval.expires_at if approval is not None else None,
+        github_write_enabled=settings.GITHUB_WRITE_ENABLED,
+        approval=_to_plan_approval_summary(approval),
+    )
+
+
 @router.post("/{task_id}/final-review/decision", response_model=FinalReviewDecisionResponse)
 async def decide_final_review(
     task_id: UUID,
@@ -1621,10 +1891,11 @@ async def decide_final_review(
 
     expected_ver_hash = compute_canonical_hash(ver_result)
     expected_diff_hash = _compute_diff_artifact_hash(diff_meta)
+    submitted_base_sha = payload.base_sha if payload.base_sha is not None else diff_meta.base_sha
     if (
         payload.diff_hash != expected_diff_hash
         or payload.verification_result_hash != expected_ver_hash
-        or payload.base_sha != diff_meta.base_sha
+        or submitted_base_sha != diff_meta.base_sha
     ):
         _typed_error(
             status.HTTP_409_CONFLICT,
@@ -1732,7 +2003,7 @@ async def decide_final_review(
             Approval.expires_at > func.now(),
             Approval.diff_hash == payload.diff_hash,
             Approval.verification_result_hash == payload.verification_result_hash,
-            Approval.base_sha == payload.base_sha,
+            Approval.base_sha == submitted_base_sha,
         )
         .values(
             decision=db_decision,
@@ -1768,7 +2039,7 @@ async def decide_final_review(
         if (
             fresh.diff_hash != payload.diff_hash
             or fresh.verification_result_hash != payload.verification_result_hash
-            or fresh.base_sha != payload.base_sha
+            or fresh.base_sha != submitted_base_sha
         ):
             _typed_error(
                 status.HTTP_409_CONFLICT,
@@ -1846,11 +2117,48 @@ async def decide_final_review(
     return _to_final_review_response(task.id, updated_approval)
 
 
+async def _compute_base_behind_by(
+    session: DbSession,
+    github_client: GitHubClient | None,
+    pr_row: PullRequest,
+) -> int | None:
+    if github_client is None:
+        return None
+    repo = (
+        await session.execute(select(Repository).where(Repository.id == pr_row.repository_id))
+    ).scalar_one_or_none()
+    if repo is None:
+        return None
+    installation = (
+        await session.execute(
+            select(GitHubInstallation).where(GitHubInstallation.id == repo.installation_id)
+        )
+    ).scalar_one_or_none()
+    if (
+        installation is None
+        or installation.suspended_at is not None
+        or installation.deleted_at is not None
+    ):
+        return None
+    try:
+        cmp_res = await github_client.compare_commits(
+            installation.installation_id,
+            repo.owner,
+            repo.name,
+            base=pr_row.base_sha,
+            head=pr_row.base_branch,
+        )
+        return cmp_res.behind_by
+    except GitHubClientError:
+        return None
+
+
 @router.get("/{task_id}/pull-request", response_model=PullRequestRead)
 async def get_task_pull_request(
     task_id: UUID,
     current_user: CurrentUser,
     session: DbSession,
+    github_client: OptionalGitHubAppClient,
 ) -> PullRequestRead:
     """Return the PullRequest publish state and GitHub identifiers for a task."""
     await _get_owned_task(session, task_id, current_user.id)
@@ -1863,7 +2171,88 @@ async def get_task_pull_request(
             "pull_request_not_found",
             "No pull request record found for this task",
         )
-    return PullRequestRead.model_validate(pr_row)
+    behind_by = await _compute_base_behind_by(session, github_client, pr_row)
+    return PullRequestRead.model_validate(pr_row).model_copy(update={"base_behind_by": behind_by})
+
+
+@router.post("/{task_id}/pull-request/refresh", response_model=PullRequestRead)
+async def refresh_task_pull_request(
+    task_id: UUID,
+    current_user: CurrentUser,
+    session: DbSession,
+    github_client: OptionalGitHubAppClient,
+) -> PullRequestRead:
+    """Re-read tracked PR state from GitHub using read-only installation access."""
+    await _get_owned_task(session, task_id, current_user.id)
+    pr_row = (
+        await session.execute(select(PullRequest).where(PullRequest.task_id == task_id))
+    ).scalar_one_or_none()
+    if pr_row is None or pr_row.pr_number is None:
+        _typed_error(
+            status.HTTP_404_NOT_FOUND,
+            "pull_request_not_found",
+            "No GitHub pull request number is recorded for this task",
+        )
+    if github_client is None:
+        _typed_error(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "github_not_configured",
+            "GitHub client is not configured",
+        )
+
+    repo = (
+        await session.execute(select(Repository).where(Repository.id == pr_row.repository_id))
+    ).scalar_one()
+    installation = (
+        await session.execute(
+            select(GitHubInstallation).where(GitHubInstallation.id == repo.installation_id)
+        )
+    ).scalar_one()
+
+    try:
+        gh_pr = await github_client.get_pull_request(
+            installation.installation_id,
+            repo.owner,
+            repo.name,
+            pr_row.pr_number,
+        )
+    except GitHubClientError as exc:
+        _map_task_github_error(exc, context="pull_request")
+
+    now = datetime.now(UTC)
+    if gh_pr.merged:
+        pr_row.pr_state = "merged"
+        pr_row.merged_at = gh_pr.merged_at or pr_row.merged_at or now
+    elif gh_pr.state == "closed":
+        pr_row.pr_state = "closed"
+    elif gh_pr.draft:
+        pr_row.pr_state = "draft"
+    else:
+        pr_row.pr_state = "open"
+
+    if gh_pr.head_sha and pr_row.commit_sha and gh_pr.head_sha != pr_row.commit_sha:
+        pr_row.head_modified_externally = True
+    pr_row.pr_url = str(gh_pr.html_url) if gh_pr.html_url else pr_row.pr_url
+    pr_row.updated_at = now
+
+    session.add(
+        AgentEvent(
+            run_id=pr_row.run_id,
+            agent="api",
+            event_type="pull_request_refreshed",
+            payload={
+                "pr_number": pr_row.pr_number,
+                "pr_state": pr_row.pr_state,
+                "head_modified_externally": pr_row.head_modified_externally,
+                "merged_at": pr_row.merged_at.isoformat() if pr_row.merged_at else None,
+            },
+        )
+    )
+    await session.commit()
+    await session.refresh(pr_row)
+
+    behind_by = await _compute_base_behind_by(session, github_client, pr_row)
+    return PullRequestRead.model_validate(pr_row).model_copy(update={"base_behind_by": behind_by})
 
 
 @router.post("/{task_id}/pull-request/retry", response_model=PullRequestRetryResponse)
@@ -1873,8 +2262,22 @@ async def retry_task_pull_request(
     session: DbSession,
     task_enqueuer: TaskEnqueuerDep,
 ) -> PullRequestRetryResponse:
-    """Re-enqueue a parked PR publish attempt from its durable publish_state."""
+    """Re-enqueue a parked PR publish attempt, or return the existing PR if completed."""
     task = await _get_owned_task(session, task_id, current_user.id)
+    pr_row = (
+        await session.execute(select(PullRequest).where(PullRequest.task_id == task_id))
+    ).scalar_one_or_none()
+
+    if task.status == TaskStatus.COMPLETED and pr_row is not None:
+        return PullRequestRetryResponse(
+            task_id=task.id,
+            run_id=pr_row.run_id,
+            status=task.status,
+            current_stage=task.current_stage,
+            enqueued=False,
+            pull_request=PullRequestRead.model_validate(pr_row),
+        )
+
     if task.status != TaskStatus.CREATING_PR or task.current_stage != "pr_retry_available":
         _typed_error(
             status.HTTP_409_CONFLICT,
@@ -1882,9 +2285,6 @@ async def retry_task_pull_request(
             "Pull request retry is only available when task is in CREATING_PR (pr_retry_available)",
         )
 
-    pr_row = (
-        await session.execute(select(PullRequest).where(PullRequest.task_id == task_id))
-    ).scalar_one_or_none()
     if pr_row is None:
         _typed_error(
             status.HTTP_404_NOT_FOUND,
@@ -1945,4 +2345,220 @@ async def retry_task_pull_request(
         status=task.status,
         current_stage=task.current_stage,
         enqueued=enqueued,
+        pull_request=PullRequestRead.model_validate(pr_row),
+    )
+
+
+@router.get("/{task_id}/report", response_model=TaskFinalReportRead)
+async def get_task_report(
+    task_id: UUID,
+    current_user: CurrentUser,
+    session: DbSession,
+    github_client: OptionalGitHubAppClient,
+) -> TaskFinalReportRead:
+    """Return consolidated final report across issue, investigation, plan, verification, and PR."""
+    task = await _get_owned_task(session, task_id, current_user.id)
+    summaries, coding_summaries, verification_summaries = await _load_run_summaries(
+        session, [task.id]
+    )
+    task_read = TaskRead.model_validate(task).model_copy(
+        update={
+            "run_summary": summaries.get(task.id, TaskRunSummary()),
+            "coding_summary": coding_summaries.get(task.id),
+            "verification_summary": verification_summaries.get(task.id),
+        }
+    )
+
+    repo = (
+        await session.execute(select(Repository).where(Repository.id == task.repository_id))
+    ).scalar_one()
+    runs = (
+        (
+            await session.execute(
+                select(TaskRun)
+                .where(TaskRun.task_id == task.id)
+                .order_by(TaskRun.created_at.asc(), TaskRun.id.asc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+
+    artifacts = (
+        (
+            await session.execute(
+                select(Artifact)
+                .join(TaskRun, Artifact.run_id == TaskRun.id)
+                .where(TaskRun.task_id == task.id)
+                .order_by(Artifact.created_at.desc(), Artifact.id.desc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+    latest_by_type: dict[str, Artifact] = {}
+    for art in artifacts:
+        if art.artifact_type not in latest_by_type:
+            latest_by_type[art.artifact_type] = art
+
+    investigation: InvestigationReport | None = None
+    inv_art = latest_by_type.get("investigation_report")
+    if inv_art is not None:
+        try:
+            investigation = InvestigationReport.model_validate(inv_art.artifact_metadata)
+        except ValidationError:
+            investigation = None
+
+    plan_summary: ReportPlanSummary | None = None
+    plan_art = latest_by_type.get("implementation_plan")
+    if plan_art is not None:
+        try:
+            plan_meta = PlanArtifactMetadata.model_validate(plan_art.artifact_metadata)
+            plan_approval = (
+                await session.execute(
+                    select(Approval)
+                    .where(
+                        Approval.run_id == plan_art.run_id,
+                        Approval.approval_type == "plan_approval",
+                        Approval.decision == "approved",
+                    )
+                    .order_by(Approval.decided_at.desc(), Approval.id.desc())
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            approver_login: str | None = None
+            if plan_approval is not None and plan_approval.decided_by is not None:
+                approver = (
+                    await session.execute(select(User).where(User.id == plan_approval.decided_by))
+                ).scalar_one_or_none()
+                if approver is not None:
+                    approver_login = approver.email
+            plan_summary = ReportPlanSummary(
+                version=plan_meta.version,
+                plan=plan_meta.plan,
+                approved_by_id=plan_approval.decided_by if plan_approval else None,
+                approved_by_login=approver_login,
+                approved_at=plan_approval.decided_at if plan_approval else None,
+                approval_comment=plan_approval.comment if plan_approval else None,
+            )
+        except ValidationError:
+            plan_summary = None
+
+    changes: CodeDiffArtifactMetadata | None = None
+    diff_art = latest_by_type.get("code_diff")
+    if diff_art is not None:
+        try:
+            changes = CodeDiffArtifactMetadata.model_validate(diff_art.artifact_metadata)
+        except ValidationError:
+            changes = None
+
+    verification: VerificationResult | None = None
+    ver_art = latest_by_type.get("verification_result")
+    if ver_art is not None:
+        try:
+            verification = VerificationResult.model_validate(ver_art.artifact_metadata)
+        except ValidationError:
+            verification = None
+
+    test_run_id = ver_art.run_id if ver_art is not None else (runs[-1].id if runs else None)
+    test_results: list[TestRunResult] = (
+        await _load_run_test_results(session, test_run_id, verification)
+        if test_run_id is not None
+        else []
+    )
+
+    pr_row = (
+        await session.execute(select(PullRequest).where(PullRequest.task_id == task_id))
+    ).scalar_one_or_none()
+    pr_read: PullRequestRead | None = None
+    if pr_row is not None:
+        behind_by = await _compute_base_behind_by(session, github_client, pr_row)
+        pr_read = PullRequestRead.model_validate(pr_row).model_copy(
+            update={"base_behind_by": behind_by}
+        )
+
+    total_input = 0
+    total_output = 0
+    total_reasoning = 0
+    total_tokens = 0
+    if runs:
+        llm_events: list[dict[str, Any]] = list(
+            (
+                await session.execute(
+                    select(AgentEvent.payload).where(
+                        AgentEvent.run_id.in_([r.id for r in runs]),
+                        AgentEvent.event_type == "llm_call",
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for ev_payload in llm_events:
+            if not isinstance(ev_payload, dict):
+                continue
+            inp = _coerce_int(ev_payload.get("input_tokens"))
+            out = _coerce_int(ev_payload.get("output_tokens"))
+            reas = _coerce_int(ev_payload.get("reasoning_tokens"))
+            tot = (
+                _coerce_int(ev_payload.get("total_tokens"))
+                if ev_payload.get("total_tokens") is not None
+                else inp + out
+            )
+            total_input += inp
+            total_output += out
+            total_reasoning += reas
+            total_tokens += tot
+
+    started_times = [r.started_at for r in runs if r.started_at is not None]
+    completed_times = [r.completed_at for r in runs if r.completed_at is not None]
+    duration_seconds: float | None = None
+    if started_times and completed_times:
+        duration_seconds = max(0.0, (max(completed_times) - min(started_times)).total_seconds())
+
+    failures: list[str] = []
+    if task.failure_reason:
+        failures.append(f"Task failure: {task.failure_reason}")
+    if pr_row is not None and pr_row.failure_reason:
+        detail = f" ({pr_row.last_error})" if pr_row.last_error else ""
+        failures.append(f"Pull request failure: {pr_row.failure_reason}{detail}")
+    if verification is not None and verification.outcome == "needs_human_review":
+        failures.extend(verification.reasons)
+
+    warnings: list[str] = []
+    if plan_art is not None:
+        try:
+            pm = PlanArtifactMetadata.model_validate(plan_art.artifact_metadata)
+            warnings.extend(pm.validation.warnings)
+        except ValidationError:
+            pass
+    if verification is not None and verification.review_report is not None:
+        if verification.review_report.review_incomplete:
+            warnings.append("Automated review was incomplete.")
+        for risk in (
+            *verification.review_report.correctness_risks,
+            *verification.review_report.security_risks,
+        ):
+            warnings.append(f"Review risk ({risk.severity}): {risk.description}")
+    if pr_row is not None and pr_row.head_modified_externally:
+        warnings.append("Pull request branch was modified externally on GitHub.")
+
+    return TaskFinalReportRead(
+        task=task_read,
+        repository=RepositoryRead.model_validate(repo),
+        investigation=investigation,
+        plan=plan_summary,
+        changes=changes,
+        test_runs=test_results,
+        verification=verification,
+        pull_request=pr_read,
+        totals=ReportTotals(
+            total_tokens=total_tokens,
+            input_tokens=total_input,
+            output_tokens=total_output,
+            reasoning_tokens=total_reasoning,
+            duration_seconds=duration_seconds,
+        ),
+        failures=list(dict.fromkeys(failures)),
+        warnings=list(dict.fromkeys(warnings)),
     )

@@ -783,3 +783,184 @@ export function getTaskVerification(taskId: string): Promise<TaskVerificationRea
     `/api/v1/tasks/${encodeURIComponent(taskId)}/verification`,
   );
 }
+
+export type ApiFinalReviewDecision = "approve" | "reject" | "dismiss";
+export type StoredFinalReviewDecision = "approved" | "rejected";
+export type PRState = "draft" | "open" | "closed" | "merged";
+export type PublishState =
+  | "PENDING"
+  | "COMMIT_CREATED"
+  | "BRANCH_CREATED"
+  | "PR_CREATED"
+  | "FAILED";
+
+export interface PRPreviewRead {
+  title: string;
+  body: string;
+  branch_name: string;
+  base_branch: string;
+  repository_full_name: string;
+}
+
+export interface FinalReviewRead {
+  task_id: string;
+  run_id: string;
+  verdict: VerificationOutcome;
+  reasons: string[];
+  pr_preview: PRPreviewRead;
+  publish_warnings: string[];
+  diff_hash: string;
+  verification_hash: string;
+  verification_result_hash: string;
+  base_sha: string;
+  expires_at: string | null;
+  github_write_enabled: boolean;
+  approval: PlanApprovalSummary | null;
+}
+
+export interface FinalReviewDecisionRequest {
+  decision: ApiFinalReviewDecision;
+  diff_hash: string;
+  verification_hash: string;
+  base_sha?: string;
+  comment?: string | null;
+}
+
+export interface FinalReviewDecisionResponse {
+  approval_id: string | null;
+  task_id: string;
+  run_id: string;
+  diff_hash: string;
+  verification_result_hash: string;
+  base_sha: string;
+  status: string;
+  decision: StoredFinalReviewDecision;
+  comment: string | null;
+  decided_by: string | null;
+  decided_at: string | null;
+  expires_at: string | null;
+  applied_at: string | null;
+}
+
+export interface PullRequestRead {
+  id: string;
+  task_id: string;
+  run_id: string;
+  repository_id: string;
+  branch_name: string;
+  base_sha: string;
+  base_branch: string;
+  commit_sha: string | null;
+  tree_sha: string | null;
+  pr_number: number | null;
+  pr_node_id: string | null;
+  pr_url: string | null;
+  pr_state: PRState | null;
+  publish_state: PublishState;
+  failure_reason: string | null;
+  last_error: string | null;
+  attempts: number;
+  head_modified_externally: boolean;
+  merged_at: string | null;
+  base_behind_by: number | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PullRequestRetryResponse {
+  task_id: string;
+  run_id: string;
+  status: TaskStatus;
+  current_stage: string | null;
+  enqueued: boolean;
+  pull_request: PullRequestRead | null;
+}
+
+export interface ReportPlanSummary {
+  version: number;
+  plan: ImplementationPlan;
+  approved_by_id: string | null;
+  approved_by_login: string | null;
+  approved_at: string | null;
+  approval_comment: string | null;
+}
+
+export interface ReportDiffSummary {
+  base_sha: string;
+  branch_name: string;
+  files_changed: number;
+  insertions: number;
+  deletions: number;
+  files: CodeDiffFileStat[];
+  diff_text: string;
+  truncated: boolean;
+}
+
+export interface ReportTotals {
+  total_tokens: number;
+  input_tokens: number;
+  output_tokens: number;
+  reasoning_tokens: number;
+  duration_seconds: number | null;
+}
+
+export interface TaskFinalReportRead {
+  task: Task;
+  repository: Repository;
+  investigation: InvestigationReport | null;
+  plan: ReportPlanSummary | null;
+  changes: ReportDiffSummary | null;
+  test_runs: TestRunResult[];
+  verification: VerificationResult | null;
+  pull_request: PullRequestRead | null;
+  totals: ReportTotals;
+  failures: string[];
+  warnings: string[];
+}
+
+export function getFinalReview(taskId: string): Promise<FinalReviewRead> {
+  return requestJson<FinalReviewRead>(
+    `/api/v1/tasks/${encodeURIComponent(taskId)}/final-review`,
+  );
+}
+
+export function decideFinalReview(
+  taskId: string,
+  payload: FinalReviewDecisionRequest,
+): Promise<FinalReviewDecisionResponse> {
+  return requestJson<FinalReviewDecisionResponse>(
+    `/api/v1/tasks/${encodeURIComponent(taskId)}/final-review/decision`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export function getTaskPullRequest(taskId: string): Promise<PullRequestRead> {
+  return requestJson<PullRequestRead>(
+    `/api/v1/tasks/${encodeURIComponent(taskId)}/pull-request`,
+  );
+}
+
+export function refreshTaskPullRequest(taskId: string): Promise<PullRequestRead> {
+  return requestJson<PullRequestRead>(
+    `/api/v1/tasks/${encodeURIComponent(taskId)}/pull-request/refresh`,
+    { method: "POST" },
+  );
+}
+
+export function retryTaskPullRequest(
+  taskId: string,
+): Promise<PullRequestRetryResponse> {
+  return requestJson<PullRequestRetryResponse>(
+    `/api/v1/tasks/${encodeURIComponent(taskId)}/pull-request/retry`,
+    { method: "POST" },
+  );
+}
+
+export function getTaskReport(taskId: string): Promise<TaskFinalReportRead> {
+  return requestJson<TaskFinalReportRead>(
+    `/api/v1/tasks/${encodeURIComponent(taskId)}/report`,
+  );
+}

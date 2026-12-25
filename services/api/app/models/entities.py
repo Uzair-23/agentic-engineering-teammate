@@ -613,6 +613,10 @@ class PullRequest(TimestampMixin, Base):
         server_default=text("false"),
         nullable=False,
     )
+    merged_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
 
     task: Mapped[Task] = relationship(back_populates="pull_request")
     run: Mapped[TaskRun] = relationship(back_populates="pull_requests")
