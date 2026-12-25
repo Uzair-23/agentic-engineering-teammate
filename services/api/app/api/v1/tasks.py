@@ -25,6 +25,7 @@ from shared_schemas import (
     InvestigationReport,
     PlanArtifactMetadata,
     StaticCheckReport,
+    VerificationResult,
 )
 from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
@@ -63,6 +64,8 @@ from app.schemas import (
     TaskPlanRead,
     TaskRead,
     TaskRunSummary,
+    TaskVerificationRead,
+    TaskVerificationSummary,
     ToolExecutionRead,
 )
 from app.services.issue_snapshot import build_issue_snapshot
@@ -533,9 +536,13 @@ def _truncate_log_text(
 async def _load_run_summaries(
     session: DbSession,
     task_ids: list[UUID],
-) -> tuple[dict[UUID, TaskRunSummary], dict[UUID, TaskCodingSummary | None]]:
+) -> tuple[
+    dict[UUID, TaskRunSummary],
+    dict[UUID, TaskCodingSummary | None],
+    dict[UUID, TaskVerificationSummary | None],
+]:
     if not task_ids:
-        return {}, {}
+        return {}, {}, {}
 
     run_rows = (
         await session.execute(
@@ -551,7 +558,7 @@ async def _load_run_summaries(
             latest_run_by_task[run_task_id] = run_id
 
     if not latest_run_by_task:
-        return {}, {}
+        return {}, {}, {}
 
     run_ids = list(latest_run_by_task.values())
     run_to_task = {run_id: task_id for task_id, run_id in latest_run_by_task.items()}
@@ -591,12 +598,15 @@ async def _load_run_summaries(
 
     latest_diff_meta: dict[UUID, dict[str, Any]] = {}
     latest_checks_meta: dict[UUID, dict[str, Any]] = {}
+    latest_verification_meta: dict[UUID, dict[str, Any]] = {}
     artifact_rows = (
         await session.execute(
             select(Artifact.run_id, Artifact.artifact_type, Artifact.artifact_metadata)
             .where(
                 Artifact.run_id.in_(run_ids),
-                Artifact.artifact_type.in_(["code_diff", "static_check_report"]),
+                Artifact.artifact_type.in_(
+                    ["code_diff", "static_check_report", "verification_result"]
+                ),
             )
             .order_by(Artifact.created_at.desc(), Artifact.id.desc())
         )
@@ -614,6 +624,8 @@ async def _load_run_summaries(
             latest_diff_meta[target_task_id] = art_meta
         elif art_type == "static_check_report" and target_task_id not in latest_checks_meta:
             latest_checks_meta[target_task_id] = art_meta
+        elif art_type == "verification_result" and target_task_id not in latest_verification_meta:
+            latest_verification_meta[target_task_id] = art_meta
 
     sandbox_timestamps: dict[UUID, list[datetime]] = {}
     lifecycle_rows = (
@@ -700,7 +712,44 @@ async def _load_run_summaries(
             sandbox_duration_ms=sandbox_duration_ms,
         )
 
-    return run_summaries, coding_summaries
+    verification_summaries: dict[UUID, TaskVerificationSummary | None] = {}
+    for task_id in latest_run_by_task:
+        ver_meta = latest_verification_meta.get(task_id)
+        if ver_meta is None:
+            verification_summaries[task_id] = None
+            continue
+        raw_outcome = ver_meta.get("outcome")
+        outcome = raw_outcome if raw_outcome in {"ready_for_review", "needs_human_review"} else None
+        raw_reasons = ver_meta.get("reasons")
+        reasons = (
+            [str(r) for r in raw_reasons if isinstance(r, str)]
+            if isinstance(raw_reasons, list)
+            else []
+        )
+        raw_attempts = ver_meta.get("repair_attempts")
+        attempts_used = len(raw_attempts) if isinstance(raw_attempts, list) else 0
+        tests_passed = 0
+        tests_failed = 0
+        raw_runs = ver_meta.get("test_runs")
+        if isinstance(raw_runs, list):
+            for tr in raw_runs:
+                if isinstance(tr, dict):
+                    counts = tr.get("counts")
+                    if isinstance(counts, dict):
+                        tests_passed += _coerce_int(counts.get("passed"))
+                        tests_failed += _coerce_int(counts.get("failed")) + _coerce_int(
+                            counts.get("errors")
+                        )
+        verification_summaries[task_id] = TaskVerificationSummary(
+            outcome=cast(Any, outcome),
+            reasons=reasons,
+            repair_attempts_used=attempts_used,
+            tests_passed=tests_passed,
+            tests_failed=tests_failed,
+            total_tokens=token_totals.get(task_id, 0),
+        )
+
+    return run_summaries, coding_summaries, verification_summaries
 
 
 @router.get("", response_model=PaginatedResponse[TaskRead])
@@ -732,13 +781,16 @@ async def list_tasks(
         .scalars()
         .all()
     )
-    summaries, coding_summaries = await _load_run_summaries(session, [row.id for row in rows])
+    summaries, coding_summaries, verification_summaries = await _load_run_summaries(
+        session, [row.id for row in rows]
+    )
     return PaginatedResponse[TaskRead](
         items=[
             TaskRead.model_validate(row).model_copy(
                 update={
                     "run_summary": summaries.get(row.id, TaskRunSummary()),
                     "coding_summary": coding_summaries.get(row.id),
+                    "verification_summary": verification_summaries.get(row.id),
                 }
             )
             for row in rows
@@ -757,11 +809,14 @@ async def get_task(
 ) -> TaskRead:
     """Return a single task owned by the current user."""
     task = await _get_owned_task(session, task_id, current_user.id)
-    summaries, coding_summaries = await _load_run_summaries(session, [task.id])
+    summaries, coding_summaries, verification_summaries = await _load_run_summaries(
+        session, [task.id]
+    )
     return TaskRead.model_validate(task).model_copy(
         update={
             "run_summary": summaries.get(task.id, TaskRunSummary()),
             "coding_summary": coding_summaries.get(task.id),
+            "verification_summary": verification_summaries.get(task.id),
         }
     )
 
@@ -1009,6 +1064,57 @@ async def list_task_executions(
         total=total,
         limit=limit,
         offset=offset,
+    )
+
+
+@router.get("/{task_id}/verification", response_model=TaskVerificationRead)
+async def get_task_verification(
+    task_id: UUID,
+    current_user: CurrentUser,
+    session: DbSession,
+) -> TaskVerificationRead:
+    """Return the latest verification_result artifact for a task owned by the current user."""
+    await _get_owned_task(session, task_id, current_user.id)
+
+    ver_artifact = (
+        await session.execute(
+            select(Artifact)
+            .join(TaskRun, Artifact.run_id == TaskRun.id)
+            .where(
+                TaskRun.task_id == task_id,
+                Artifact.artifact_type == "verification_result",
+            )
+            .order_by(Artifact.created_at.desc(), Artifact.id.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if ver_artifact is None:
+        _typed_error(
+            status.HTTP_404_NOT_FOUND,
+            "verification_not_found",
+            "Verification result not found",
+        )
+
+    try:
+        verification = VerificationResult.model_validate(ver_artifact.artifact_metadata)
+    except ValidationError as exc:
+        _LOGGER.error(
+            "invalid_verification_result_artifact",
+            task_id=str(task_id),
+            artifact_id=str(ver_artifact.id),
+            error=str(exc),
+        )
+        _typed_error(
+            status.HTTP_500_INTERNAL_SERVER_ERROR,
+            "invalid_verification_result",
+            "Stored verification result failed schema validation",
+        )
+
+    return TaskVerificationRead(
+        artifact_id=ver_artifact.id,
+        run_id=ver_artifact.run_id,
+        created_at=ver_artifact.created_at,
+        verification=verification,
     )
 
 

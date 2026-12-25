@@ -34,6 +34,122 @@ export interface TaskCodingSummary {
   sandbox_duration_ms: number | null;
 }
 
+export type VerificationOutcome = "ready_for_review" | "needs_human_review";
+
+export interface TaskVerificationSummary {
+  outcome: VerificationOutcome | null;
+  reasons: string[];
+  repair_attempts_used: number;
+  tests_passed: number;
+  tests_failed: number;
+  total_tokens: number;
+}
+
+export interface TestCounts {
+  passed: number;
+  failed: number;
+  errors: number;
+  skipped: number;
+}
+
+export interface TestFailure {
+  test_id: string;
+  file?: string | null;
+  line?: number | null;
+  message: string;
+  excerpt: string;
+  repo_frames: string[];
+  origin?: "pre_existing" | "regression" | "new_test_failure" | null;
+  flaky?: boolean;
+}
+
+export interface TestRunResult {
+  phase: "baseline" | "relevant" | "broad" | "rerun";
+  command: string;
+  exit_code: number;
+  duration_s: number;
+  counts: TestCounts;
+  failures: TestFailure[];
+  classification: string;
+  environment_failure_kind?: string | null;
+  flaky: boolean;
+  output_truncated: boolean;
+  truncated_failures_count: number;
+  reason?: string | null;
+}
+
+export interface RepairAttemptRecord {
+  attempt: number;
+  code_edits_artifact_id?: string | null;
+  code_diff_artifact_id?: string | null;
+  failures_before: number;
+  failures_after: number;
+  tokens_used: number;
+  llm_calls: number;
+  duration_s: number;
+  result: string;
+}
+
+export interface ReviewRisk {
+  description: string;
+  severity: "low" | "medium" | "high";
+  file?: string | null;
+  line_range?: string | null;
+  verified: boolean;
+}
+
+export interface UnrelatedChange {
+  file: string;
+  reason: string;
+}
+
+export interface TestCoverageAssessment {
+  covers_reported_behavior: "yes" | "no" | "unclear";
+  cited_tests: string[];
+  reasoning: string;
+}
+
+export interface ReviewReport {
+  matches_plan: boolean;
+  unrelated_changes: UnrelatedChange[];
+  correctness_risks: ReviewRisk[];
+  security_risks: ReviewRisk[];
+  test_coverage: TestCoverageAssessment;
+  missing_evidence: string[];
+  summary: string;
+  review_incomplete: boolean;
+}
+
+export interface DeterministicPreChecks {
+  files_outside_plan_scope: string[];
+  new_dependencies_added: string[];
+  ci_docker_manifest_changes: string[];
+  source_without_test_changes: boolean;
+  whitespace_only_churn_ratio: number;
+  secret_hits: string[];
+  files_changed: number;
+  insertions: number;
+  deletions: number;
+}
+
+export interface VerificationResult {
+  outcome: VerificationOutcome;
+  reasons: string[];
+  test_runs: TestRunResult[];
+  repair_attempts: RepairAttemptRecord[];
+  review_report?: ReviewReport | null;
+  pre_checks?: DeterministicPreChecks | null;
+  base_sha: string;
+  diff_hash?: string | null;
+}
+
+export interface TaskVerificationRead {
+  artifact_id: string;
+  run_id: string;
+  created_at: string;
+  verification: VerificationResult;
+}
+
 export interface CodeDiffFileStat {
   path: string;
   insertions: number;
@@ -108,6 +224,7 @@ export interface Task {
   updated_at: string;
   run_summary?: TaskRunSummary | null;
   coding_summary?: TaskCodingSummary | null;
+  verification_summary?: TaskVerificationSummary | null;
 }
 
 export type InvestigationOutcome =
@@ -658,5 +775,11 @@ export function listTaskExecutions(
   });
   return requestJson<PaginatedResponse<ToolExecutionRead>>(
     `/api/v1/tasks/${encodeURIComponent(taskId)}/executions?${params.toString()}`,
+  );
+}
+
+export function getTaskVerification(taskId: string): Promise<TaskVerificationRead> {
+  return requestJson<TaskVerificationRead>(
+    `/api/v1/tasks/${encodeURIComponent(taskId)}/verification`,
   );
 }

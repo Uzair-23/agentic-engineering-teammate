@@ -10,6 +10,8 @@ from shared_schemas import (
     ImplementationPlan,
     PlanValidationResult,
     StaticCheckReport,
+    VerificationOutcome,
+    VerificationResult,
 )
 
 from app.models.enums import TaskStatus
@@ -177,6 +179,17 @@ class TaskCodingSummary(BaseModel):
     sandbox_duration_ms: int | None = None
 
 
+class TaskVerificationSummary(BaseModel):
+    """Deterministic Phase 6 verification summary of a task's latest run."""
+
+    outcome: VerificationOutcome | None = None
+    reasons: list[str] = Field(default_factory=list)
+    repair_attempts_used: int = 0
+    tests_passed: int = 0
+    tests_failed: int = 0
+    total_tokens: int = 0
+
+
 class TaskRead(BaseModel):
     """Serialized task state."""
 
@@ -196,6 +209,7 @@ class TaskRead(BaseModel):
     updated_at: datetime
     run_summary: TaskRunSummary | None = None
     coding_summary: TaskCodingSummary | None = None
+    verification_summary: TaskVerificationSummary | None = None
 
 
 class EventRead(BaseModel):
@@ -318,3 +332,12 @@ class ToolExecutionRead(BaseModel):
     resource_usage: dict[str, Any] | None = None
     error_code: str | None = None
     created_at: datetime
+
+
+class TaskVerificationRead(BaseModel):
+    """Latest verification_result artifact with test runs, repair attempts, and review."""
+
+    artifact_id: UUID
+    run_id: UUID
+    created_at: datetime
+    verification: VerificationResult

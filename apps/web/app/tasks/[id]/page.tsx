@@ -6,6 +6,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CodingReviewSection } from "@/components/coding-review-section";
 import { PlanReviewSection } from "@/components/plan-review-section";
 import { StatusBadge } from "@/components/status-badge";
+import { VerificationSection } from "@/components/verification-section";
 import {
   ApiError,
   cancelTask,
@@ -14,6 +15,7 @@ import {
   getTaskDiff,
   getTaskInvestigation,
   getTaskPlan,
+  getTaskVerification,
   listTaskEvents,
   listTaskExecutions,
   type AgentEvent,
@@ -24,12 +26,14 @@ import {
   type Task,
   type TaskDiffRead,
   type TaskPlanRead,
+  type TaskVerificationRead,
   type ToolExecutionRead,
 } from "@/lib/api";
 import {
   formatDurationMs,
   shouldFetchCodingArtifacts,
 } from "@/lib/coding-helpers";
+import { shouldFetchVerification } from "@/lib/verification-helpers";
 import {
   APPROVAL_POLL_INTERVAL_MS,
   canCancelTaskStatus,
@@ -343,6 +347,80 @@ function describeEvent(event: AgentEvent): TimelineEntry {
         detail: "Removed disposable container and workspace volume.",
         tone: "default",
       };
+    case "sandbox_rematerialized":
+      return {
+        title: "Sandbox rematerialized",
+        detail: "Recreated workspace from base commit and re-applied stored edits.",
+        tone: "default",
+      };
+    case "test_setup_detected":
+      return {
+        title: "Test setup detected",
+        detail: `Framework: ${readString(payload, "framework") ?? "pytest"}.`,
+        tone: "default",
+      };
+    case "dependencies_not_installed":
+      return {
+        title: "Dependencies not installed",
+        detail: "Third-party dependency installation is disabled (SANDBOX_DEPENDENCY_INSTALL_ENABLED=false).",
+        tone: "rate_limit",
+      };
+    case "tests_selected":
+      return {
+        title: "Tests selected",
+        detail: "Selected relevant test targets from plan and changed files.",
+        tone: "default",
+      };
+    case "test_run_completed": {
+      const phase = readString(payload, "phase") ?? "test";
+      const cls = readString(payload, "classification") ?? "completed";
+      return {
+        title: `Test run (${phase}): ${formatStageLabel(cls)}`,
+        detail: `Exit code ${readNumber(payload, "exit_code") ?? "?"}`,
+        tone: cls === "passed" ? "success" : "rate_limit",
+      };
+    }
+    case "broad_tests_skipped":
+      return {
+        title: "Broad test suite skipped",
+        detail: readString(payload, "reason") ?? "Skipped broad suite.",
+        tone: "default",
+      };
+    case "tests_aggregated":
+      return {
+        title: "Test results aggregated",
+        detail: `Relevant: ${formatStageLabel(readString(payload, "relevant_classification"))}.`,
+        tone: "default",
+      };
+    case "repair_attempt_started":
+      return {
+        title: `Repair attempt #${readNumber(payload, "attempt") ?? "?"} started`,
+        detail: `Failing tests before: ${readNumber(payload, "failures_before") ?? 0}.`,
+        tone: "rate_limit",
+      };
+    case "repair_attempt_finished":
+      return {
+        title: `Repair attempt #${readNumber(payload, "attempt") ?? "?"}: ${readString(payload, "result") ?? "done"}`,
+        detail: `Tokens used: ${readNumber(payload, "tokens_used") ?? 0}.`,
+        tone: readString(payload, "result") === "applied" ? "success" : "rate_limit",
+      };
+    case "review_verified":
+      return {
+        title: "Diff review verified",
+        detail: `Matches plan: ${payload["matches_plan"] === true ? "yes" : "no"}.`,
+        tone: "default",
+      };
+    case "verification_completed": {
+      const outcome = readString(payload, "outcome") ?? "needs_human_review";
+      return {
+        title:
+          outcome === "ready_for_review"
+            ? "Verification: Ready for human review"
+            : "Verification: Needs human review",
+        detail: `Repair attempts: ${readNumber(payload, "repair_attempts") ?? 0}.`,
+        tone: outcome === "ready_for_review" ? "success" : "rate_limit",
+      };
+    }
     default: {
       const toolName = readString(payload, "tool_name") ?? readString(payload, "tool");
       if (toolName) {
@@ -487,6 +565,15 @@ function TaskDetailContent({ taskId }: { taskId: string }) {
   const [executionsLoading, setExecutionsLoading] = useState<boolean>(false);
   const [executionsError, setExecutionsError] = useState<string | null>(null);
 
+  const [verificationData, setVerificationData] =
+    useState<TaskVerificationRead | null>(null);
+  const [verificationLoading, setVerificationLoading] = useState<boolean>(false);
+  const [verificationError, setVerificationError] = useState<string | null>(
+    null,
+  );
+  const [verificationChecked, setVerificationChecked] =
+    useState<boolean>(false);
+
   const [isCancelling, setIsCancelling] = useState<boolean>(false);
   const [cancelError, setCancelError] = useState<string | null>(null);
   const [refreshNonce, setRefreshNonce] = useState<number>(0);
@@ -495,6 +582,36 @@ function TaskDetailContent({ taskId }: { taskId: string }) {
   const mountedRef = useRef<boolean>(true);
   const reportLoadedRef = useRef<boolean>(false);
   const hasLoadedTaskRef = useRef<boolean>(false);
+
+  const fetchVerification = useCallback(async (id: string) => {
+    setVerificationLoading(true);
+    setVerificationError(null);
+    try {
+      const data = await getTaskVerification(id);
+      if (!mountedRef.current) {
+        return;
+      }
+      setVerificationData(data);
+    } catch (err) {
+      if (!mountedRef.current) {
+        return;
+      }
+      if (err instanceof ApiError && err.status === 404) {
+        setVerificationData(null);
+      } else {
+        setVerificationError(
+          err instanceof Error
+            ? err.message
+            : "Failed to load verification results",
+        );
+      }
+    } finally {
+      if (mountedRef.current) {
+        setVerificationLoading(false);
+        setVerificationChecked(true);
+      }
+    }
+  }, []);
 
   const fetchPlan = useCallback(async (id: string) => {
     setPlanLoading(true);
@@ -652,6 +769,10 @@ function TaskDetailContent({ taskId }: { taskId: string }) {
           void fetchCodingOutputs(taskId);
         }
 
+        if (shouldFetchVerification(taskData)) {
+          void fetchVerification(taskId);
+        }
+
         const nextInterval = getPollIntervalMs(taskData);
         if (nextInterval !== null) {
           setNextPollDelayMs(nextInterval);
@@ -700,7 +821,7 @@ function TaskDetailContent({ taskId }: { taskId: string }) {
         timerRef.current = null;
       }
     };
-  }, [taskId, refreshNonce, fetchInvestigation, fetchPlan, fetchCodingOutputs]);
+  }, [taskId, refreshNonce, fetchInvestigation, fetchPlan, fetchCodingOutputs, fetchVerification]);
 
   async function handleCancel() {
     if (!task || isCancelling) {
@@ -1032,6 +1153,15 @@ function TaskDetailContent({ taskId }: { taskId: string }) {
         decisionError={decisionError}
         onRetryLoad={() => void fetchPlan(task.id)}
         onSubmitDecision={handlePlanDecision}
+      />
+
+      <VerificationSection
+        task={task}
+        data={verificationData}
+        loading={verificationLoading}
+        error={verificationError}
+        checked={verificationChecked}
+        onRetry={() => void fetchVerification(task.id)}
       />
 
       <CodingReviewSection

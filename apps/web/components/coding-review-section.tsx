@@ -280,6 +280,7 @@ export function CodingReviewSection({
               return (
                 <div
                   key={fileDiff.path}
+                  id={`diff-file-${encodeURIComponent(fileDiff.path)}`}
                   className="overflow-hidden rounded-lg border border-zinc-800 bg-zinc-950"
                 >
                   <button
