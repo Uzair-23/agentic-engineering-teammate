@@ -50,6 +50,22 @@ class InvestigationState(TypedDict, total=False):
     static_check_report_artifact_id: str | None
     static_checks_passed: bool | None
 
+    test_setup_artifact_id: str | None
+    selected_tests_artifact_id: str | None
+    baseline_test_artifact_id: str | None
+    relevant_test_artifact_id: str | None
+    broad_test_artifact_id: str | None
+    rerun_test_artifact_id: str | None
+    test_run_artifact_ids: list[str]
+    test_outcome: str | None
+    repair_attempts: int
+    repair_history_artifact_ids: list[str]
+    repair_decision_action: str | None
+    review_report_artifact_id: str | None
+    verification_result_artifact_id: str | None
+    verification_outcome: str | None
+    verification_reasons: list[str]
+
     candidate_paths: list[str]
     needs_clarification_early: bool
     out_of_scope_early: bool

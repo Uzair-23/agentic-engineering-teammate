@@ -80,6 +80,7 @@ class WorkerSettings(BaseSettings):
     LLM_FALLBACK_TPM: int = Field(gt=0)
     LLM_FALLBACK_TPD: int = Field(gt=0)
     LLM_FALLBACK_MAX_COMPLETION_TOKENS: int = Field(default=2000, gt=0)
+    LLM_REVIEW_MODEL: Annotated[str | None, BeforeValidator(_empty_to_none)] = None
 
     LLM_MAX_REQUEST_TOKENS: int = Field(default=6000, gt=0)
     TASK_TOKEN_BUDGET: int = Field(gt=0)
@@ -89,6 +90,9 @@ class WorkerSettings(BaseSettings):
     NODE_TOKEN_BUDGET_CREATE_PLAN: int = Field(default=12000, gt=0)
     NODE_TOKEN_BUDGET_REPAIR_PLAN: int = Field(default=5000, gt=0)
     NODE_TOKEN_BUDGET_GENERATE_EDITS: int = Field(default=9000, gt=0)
+    NODE_TOKEN_BUDGET_REPAIR: int = Field(default=12000, gt=0)
+    NODE_TOKEN_BUDGET_REVIEW: int = Field(default=6000, gt=0)
+    REPAIR_MAX_ATTEMPTS: int = Field(default=2, ge=0, le=5)
     PLAN_MAX_STEPS: int = Field(default=12, ge=1)
     PLAN_MAX_FILES: int = Field(default=10, ge=1)
     CODING_MAX_FILES: int = Field(default=10, ge=1, le=50)
@@ -163,6 +167,8 @@ class WorkerSettings(BaseSettings):
             "create_plan": self.NODE_TOKEN_BUDGET_CREATE_PLAN,
             "repair_plan": self.NODE_TOKEN_BUDGET_REPAIR_PLAN,
             "generate_edits": self.NODE_TOKEN_BUDGET_GENERATE_EDITS,
+            "repair": self.NODE_TOKEN_BUDGET_REPAIR,
+            "review": self.NODE_TOKEN_BUDGET_REVIEW,
         }
 
     def require_sandbox_client_config(self) -> tuple[str, str]:

@@ -91,7 +91,7 @@ class GroqProvider:
         self,
         settings: WorkerSettings,
         *,
-        role: Literal["primary", "fallback"] = "primary",
+        role: Literal["primary", "fallback", "review"] = "primary",
         client: Any | None = None,
     ) -> None:
         if role == "fallback":
@@ -105,6 +105,10 @@ class GroqProvider:
             self._provider = settings.LLM_FALLBACK_PROVIDER
             self._model = settings.LLM_FALLBACK_MODEL
             self._max_completion_tokens = settings.LLM_FALLBACK_MAX_COMPLETION_TOKENS
+        elif role == "review":
+            self._provider = settings.LLM_PRIMARY_PROVIDER
+            self._model = settings.LLM_REVIEW_MODEL or settings.LLM_PRIMARY_MODEL
+            self._max_completion_tokens = settings.LLM_PRIMARY_MAX_COMPLETION_TOKENS
         else:
             self._provider = settings.LLM_PRIMARY_PROVIDER
             self._model = settings.LLM_PRIMARY_MODEL

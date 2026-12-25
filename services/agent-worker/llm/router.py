@@ -51,6 +51,8 @@ class LLMRouter:
         daily_quota_store: DailyQuotaStore,
         fallback_provider: LLMProvider | None = None,
         fallback_factory: Callable[[], LLMProvider] | None = None,
+        review_provider: LLMProvider | None = None,
+        review_factory: Callable[[], LLMProvider] | None = None,
         budget_tracker: TaskTokenBudget | None = None,
         rate_limiter: ProviderRateLimiter | None = None,
         sleep: Callable[[float], Awaitable[None]] | None = None,
@@ -130,6 +132,24 @@ class LLMRouter:
             tpm=settings.LLM_FALLBACK_TPM,
             tpd=settings.LLM_FALLBACK_TPD,
         )
+        if settings.LLM_REVIEW_MODEL and settings.LLM_REVIEW_MODEL != settings.LLM_PRIMARY_MODEL:
+            self._review_config: ProviderRateConfig | None = ProviderRateConfig(
+                provider=settings.LLM_PRIMARY_PROVIDER,
+                model=settings.LLM_REVIEW_MODEL,
+                rpm=settings.LLM_PRIMARY_RPM,
+                rpd=settings.LLM_PRIMARY_RPD,
+                tpm=settings.LLM_PRIMARY_TPM,
+                tpd=settings.LLM_PRIMARY_TPD,
+            )
+            if review_provider is not None:
+                self._review: LLMProvider | None = review_provider
+            elif review_factory is not None:
+                self._review = review_factory()
+            else:
+                self._review = None
+        else:
+            self._review_config = None
+            self._review = None
 
     @property
     def budget(self) -> TaskTokenBudget:
@@ -352,15 +372,25 @@ class LLMRouter:
         started_at = self._clock()
         stats = _CallStats()
         fallback_used = False
-        active_provider = self._primary_config.provider
-        active_model = self._primary_config.model
+        is_review_node = request.node == "review" or request.node.startswith("review:")
+        use_review = is_review_node and self._review_config is not None and self._review is not None
+        selected_provider = (
+            self._review if use_review and self._review is not None else self._primary
+        )
+        selected_config = (
+            self._review_config
+            if use_review and self._review_config is not None
+            else self._primary_config
+        )
+        active_provider = selected_config.provider
+        active_model = selected_config.model
         outcome = "ok"
 
         try:
             try:
                 return await self._execute_provider(
-                    self._primary,
-                    self._primary_config,
+                    selected_provider,
+                    selected_config,
                     request,
                     stats,
                     is_fallback=False,
@@ -432,6 +462,8 @@ def create_router(
     daily_quota_store: DailyQuotaStore,
     primary_provider: LLMProvider | None = None,
     fallback_factory: Callable[[], LLMProvider] | None = None,
+    review_provider: LLMProvider | None = None,
+    review_factory: Callable[[], LLMProvider] | None = None,
     sleep: Callable[[float], Awaitable[None]] | None = None,
     clock: Callable[[], float] | None = None,
     on_llm_call: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
@@ -446,10 +478,17 @@ def create_router(
         if fallback_factory is not None
         else (lambda: GroqProvider(settings, role="fallback"))
     )
+    resolved_review_factory = (
+        review_factory
+        if review_factory is not None
+        else (lambda: GroqProvider(settings, role="review"))
+    )
     return LLMRouter(
         settings,
         primary_provider=resolved_primary,
         fallback_factory=resolved_fallback_factory,
+        review_provider=review_provider,
+        review_factory=resolved_review_factory,
         daily_quota_store=daily_quota_store,
         sleep=sleep,
         clock=clock,

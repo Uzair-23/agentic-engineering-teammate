@@ -32,6 +32,8 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from graphs.coding import build_coding_nodes
+from graphs.testing import build_testing_nodes
+from graphs.verification import build_verification_nodes
 from llm.base import LLMRequest
 from llm.errors import BudgetExceededError
 from policies.plan_validation import validate_plan_against_repo
@@ -257,6 +259,8 @@ def build_investigation_graph(
     on_before_node: Callable[[str], Awaitable[None]] | None = None,
     stop_after_investigation: bool = False,
     include_coding: bool = True,
+    include_testing: bool = True,
+    include_verification: bool = True,
 ) -> CompiledStateGraph[InvestigationState, Any, Any, Any]:
     """Compile the Phase 3/4/5 LangGraph investigation, planning, and coding workflow."""
     cache = tool_cache if tool_cache is not None else RepositoryToolCache()
@@ -1495,6 +1499,30 @@ def build_investigation_graph(
             return "generate_edits"
         return "inspect_diff"
 
+    def _route_after_run_relevant(
+        state: InvestigationState,
+    ) -> Literal["rerun_failed", "run_broad_tests"]:
+        if state.get("test_outcome") == "code_failure":
+            return "rerun_failed"
+        return "run_broad_tests"
+
+    def _route_after_repair_decision(
+        state: InvestigationState,
+    ) -> Literal["repair", "review", "finalize_verification"]:
+        action = state.get("repair_decision_action")
+        if action == "repair":
+            return "repair"
+        if action == "review":
+            return "review"
+        return "finalize_verification"
+
+    def _route_after_repair(
+        state: InvestigationState,
+    ) -> Literal["run_relevant_tests", "finalize_verification"]:
+        if state.get("repair_decision_action") == "rerun":
+            return "run_relevant_tests"
+        return "finalize_verification"
+
     graph: StateGraph[InvestigationState, Any, Any, Any] = StateGraph(InvestigationState)
     graph.add_node("understand_issue", understand_issue_node)
     graph.add_node("repository_recon", repository_recon_node)
@@ -1527,6 +1555,24 @@ def build_investigation_graph(
                     coding_node_name,
                     cast(Any, _wrap_coding_node(coding_node_name, coding_node_fn)),
                 )
+            if include_testing:
+                testing_nodes = build_testing_nodes(
+                    ctx,
+                    tool_cache=cache,
+                    include_repair_and_review=include_verification,
+                )
+                for test_node_name, test_node_fn in testing_nodes.items():
+                    graph.add_node(
+                        test_node_name,
+                        cast(Any, _wrap_coding_node(test_node_name, test_node_fn)),
+                    )
+                if include_verification:
+                    ver_nodes = build_verification_nodes(ctx)
+                    for ver_node_name, ver_node_fn in ver_nodes.items():
+                        graph.add_node(
+                            ver_node_name,
+                            cast(Any, _wrap_coding_node(ver_node_name, ver_node_fn)),
+                        )
 
     graph.add_edge(START, "understand_issue")
     graph.add_conditional_edges(
@@ -1588,7 +1634,45 @@ def build_investigation_graph(
             )
             graph.add_edge("inspect_diff", "static_checks")
             graph.add_edge("static_checks", "finalize_coding")
-            graph.add_edge("finalize_coding", END)
+            if include_testing:
+                graph.add_edge("finalize_coding", "detect_test_setup")
+                graph.add_edge("detect_test_setup", "prepare_environment")
+                graph.add_edge("prepare_environment", "select_tests")
+                graph.add_edge("select_tests", "baseline_relevant_tests")
+                graph.add_edge("baseline_relevant_tests", "run_relevant_tests")
+                graph.add_conditional_edges(
+                    "run_relevant_tests",
+                    _route_after_run_relevant,
+                    {"rerun_failed": "rerun_failed", "run_broad_tests": "run_broad_tests"},
+                )
+                graph.add_edge("rerun_failed", "run_broad_tests")
+                graph.add_edge("run_broad_tests", "aggregate_tests")
+                if include_verification:
+                    graph.add_edge("aggregate_tests", "repair_decision")
+                    graph.add_conditional_edges(
+                        "repair_decision",
+                        _route_after_repair_decision,
+                        {
+                            "repair": "repair",
+                            "review": "review",
+                            "finalize_verification": "finalize_verification",
+                        },
+                    )
+                    graph.add_conditional_edges(
+                        "repair",
+                        _route_after_repair,
+                        {
+                            "run_relevant_tests": "run_relevant_tests",
+                            "finalize_verification": "finalize_verification",
+                        },
+                    )
+                    graph.add_edge("review", "verify_review")
+                    graph.add_edge("verify_review", "finalize_verification")
+                    graph.add_edge("finalize_verification", END)
+                else:
+                    graph.add_edge("aggregate_tests", END)
+            else:
+                graph.add_edge("finalize_coding", END)
 
     return graph.compile(checkpointer=checkpointer)
 
@@ -1732,8 +1816,10 @@ async def resume_plan_approval_pipeline(
     checkpointer: BaseCheckpointSaver[Any] | None = None,
     on_before_node: Callable[[str], Awaitable[None]] | None = None,
     stop_after_plan: bool = False,
+    stop_after_coding: bool = False,
+    stop_after_tests: bool = False,
 ) -> PipelineResult:
-    """Resume a checkpointed workflow paused at `await_plan_approval` (or mid-coding)."""
+    """Resume a checkpointed workflow paused at `await_plan_approval` (or mid-coding/testing)."""
     from worker.runner import PipelineResult, WorkerStageError
 
     async def _resume_with_checkpointer(saver: BaseCheckpointSaver[Any]) -> PipelineResult:
@@ -1743,6 +1829,10 @@ async def resume_plan_approval_pipeline(
             on_before_node=on_before_node,
             stop_after_investigation=False,
             include_coding=not stop_after_plan,
+            include_testing=not stop_after_plan and not stop_after_coding,
+            include_verification=(
+                not stop_after_plan and not stop_after_coding and not stop_after_tests
+            ),
         )
         config: Any = {"configurable": {"thread_id": str(ctx.run_id)}}
         existing_state = await compiled.aget_state(config)
@@ -1776,6 +1866,32 @@ async def resume_plan_approval_pipeline(
                 "Implementation plan failed deterministic validation",
                 failure_reason="PLAN_INVALID",
                 stage="validate_plan",
+            )
+
+        if final_state.get("current_stage") in {
+            "aggregate_tests",
+            "needs_human_review",
+            "ready_for_review",
+        }:
+            stage_val = str(final_state["current_stage"])
+            status_val = (
+                TaskStatus.AWAITING_HUMAN_REVIEW
+                if stage_val in {"needs_human_review", "ready_for_review"}
+                else TaskStatus.TESTING
+            )
+            return PipelineResult(
+                current_stage=cast(Any, stage_val),
+                task_status=status_val,
+                details={
+                    "approval_id": str(approval_id),
+                    "plan_artifact_id": final_state.get("plan_artifact_id"),
+                    "code_edits_artifact_id": final_state.get("code_edits_artifact_id"),
+                    "code_diff_artifact_id": final_state.get("code_diff_artifact_id"),
+                    "test_run_artifact_ids": final_state.get("test_run_artifact_ids"),
+                    "test_outcome": final_state.get("test_outcome"),
+                    "verification_outcome": final_state.get("verification_outcome"),
+                    "verification_reasons": final_state.get("verification_reasons"),
+                },
             )
 
         if final_state.get("current_stage") == "coding_complete":

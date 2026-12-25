@@ -881,6 +881,19 @@ def test_structural_graph_enforces_approval_gate_before_any_coding_node(tmp_path
         "inspect_diff",
         "static_checks",
         "finalize_coding",
+        "detect_test_setup",
+        "prepare_environment",
+        "select_tests",
+        "baseline_relevant_tests",
+        "run_relevant_tests",
+        "rerun_failed",
+        "run_broad_tests",
+        "aggregate_tests",
+        "repair_decision",
+        "repair",
+        "review",
+        "verify_review",
+        "finalize_verification",
     )
     for required_node in expected_coding_nodes:
         assert required_node in drawable.nodes, f"Missing coding node {required_node!r}"
@@ -899,6 +912,10 @@ def test_structural_graph_enforces_approval_gate_before_any_coding_node(tmp_path
         "edit",
         "apply",
         "create_pr",
+        "test",
+        "repair",
+        "review",
+        "verification",
     )
     for node_id in drawable.nodes:
         lowered = node_id.lower()

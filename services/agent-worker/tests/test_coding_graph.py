@@ -120,8 +120,9 @@ class _CodingTestDB:
         db = self
 
         class _Result:
-            def __init__(self, row: Any) -> None:
+            def __init__(self, row: Any, rows: list[Any] | None = None) -> None:
                 self._row = row
+                self._rows = rows if rows is not None else ([] if row is None else [row])
 
             def scalar_one_or_none(self) -> Any:
                 return self._row
@@ -133,6 +134,12 @@ class _CodingTestDB:
 
             def first(self) -> Any:
                 return self._row
+
+            def scalars(self) -> _Result:
+                return self
+
+            def all(self) -> list[Any]:
+                return list(self._rows)
 
         class _Session:
             def add(self, obj: Any) -> None:
@@ -199,14 +206,18 @@ class _CodingTestDB:
                         "implementation_plan",
                         "investigation_report",
                         "issue_snapshot",
+                        "test_baseline",
+                        "code_edits",
+                        "code_diff",
+                        "test_run",
                     ):
                         if art_type in param_vals:
                             matching = [
                                 a for a in db.artifacts.values() if a.artifact_type == art_type
                             ]
-                            matching.sort(key=lambda a: a.created_at, reverse=True)
-                            return _Result(matching[0] if matching else None)
-                    return _Result(None)
+                            matching.sort(key=lambda a: a.created_at, reverse="DESC" in sql)
+                            return _Result(matching[0] if matching else None, matching)
+                    return _Result(None, [])
                 return _Result(None)
 
         @asynccontextmanager
@@ -805,6 +816,7 @@ async def test_coding_happy_path_after_plan_approval(tmp_path: Path) -> None:
         router=router,
         checkpointer=saver,
         sandbox_client=sandbox_client,
+        stop_after_coding=True,
     )
     await sandbox_client.aclose()
 
@@ -889,6 +901,7 @@ async def test_coding_scope_violation_fails_and_destroys_sandbox(tmp_path: Path)
         router=router,
         checkpointer=saver,
         sandbox_client=sandbox_client,
+        stop_after_coding=True,
     )
     await sandbox_client.aclose()
 
@@ -922,6 +935,7 @@ async def test_coding_ambiguous_old_text_retries_once_then_succeeds(tmp_path: Pa
         router=router,
         checkpointer=saver,
         sandbox_client=sandbox_client,
+        stop_after_coding=True,
     )
     await sandbox_client.aclose()
 
@@ -955,6 +969,7 @@ async def test_coding_ambiguous_old_text_fails_after_one_retry(tmp_path: Path) -
         router=router,
         checkpointer=saver,
         sandbox_client=sandbox_client,
+        stop_after_coding=True,
     )
     await sandbox_client.aclose()
 
@@ -997,6 +1012,7 @@ async def test_coding_secret_in_diff_fails_with_secret_detected(tmp_path: Path) 
         router=router,
         checkpointer=saver,
         sandbox_client=sandbox_client,
+        stop_after_coding=True,
     )
     await sandbox_client.aclose()
 
@@ -1028,6 +1044,7 @@ async def test_coding_static_check_failure_recorded_without_looping(tmp_path: Pa
         router=router,
         checkpointer=saver,
         sandbox_client=sandbox_client,
+        stop_after_coding=True,
     )
     await sandbox_client.aclose()
 
@@ -1064,6 +1081,7 @@ async def test_coding_sandbox_timeout_destroys_sandbox(tmp_path: Path) -> None:
         router=router,
         checkpointer=saver,
         sandbox_client=sandbox_client,
+        stop_after_coding=True,
     )
     await sandbox_client.aclose()
 
@@ -1149,6 +1167,7 @@ async def test_coding_crash_and_resume_without_second_sandbox(tmp_path: Path) ->
             approval_id=approval.id,
             checkpointer=saver,
             on_before_node=_crash_at_generate,
+            stop_after_coding=True,
         )
 
     assert len(server.create_calls) == 1
@@ -1159,6 +1178,7 @@ async def test_coding_crash_and_resume_without_second_sandbox(tmp_path: Path) ->
         ctx,
         approval_id=approval.id,
         checkpointer=saver,
+        stop_after_coding=True,
     )
     await sandbox_client.aclose()
 

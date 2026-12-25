@@ -94,6 +94,9 @@ class PipelineResult:
         "await_plan_approval",
         "planning_approved",
         "coding_complete",
+        "aggregate_tests",
+        "ready_for_review",
+        "needs_human_review",
         "needs_clarification",
     ]
     task_status: TaskStatus = TaskStatus.ANALYZING
@@ -628,6 +631,8 @@ async def run_resume_async(
     sandbox_client: SandboxClient | None = None,
     on_before_node: Callable[[str], Awaitable[None]] | None = None,
     stop_after_plan: bool = False,
+    stop_after_coding: bool = False,
+    stop_after_tests: bool = False,
 ) -> str:
     """Resume a paused run using the persisted Approval row as source of truth."""
     resolved_settings = settings if settings is not None else load_worker_settings()
@@ -843,6 +848,8 @@ async def run_resume_async(
             checkpointer=checkpointer,
             on_before_node=on_before_node,
             stop_after_plan=stop_after_plan,
+            stop_after_coding=stop_after_coding,
+            stop_after_tests=stop_after_tests,
         )
         return result.current_stage
 
