@@ -14,7 +14,11 @@ from datetime import UTC, datetime, timedelta
 
 from runner.config import SandboxManagerSettings
 from runner.docker_adapter import ContainerSpec, DockerSDKBackend
-from runner.manager import SandboxManager
+from runner.manager import (
+    SandboxManager,
+    deps_volume_name_for_run,
+    volume_name_for_run,
+)
 from runner.policy_audit import (
     EXPECTED_SANDBOX_USER,
     LABEL_CREATED_AT,
@@ -347,6 +351,173 @@ async def run_selftest() -> list[SelfTestCaseResult]:
             "reaper_removes_orphan",
             ok,
             f"removed_c={len(report.removed_containers)} removed_v={len(report.removed_volumes)}",
+        )
+    )
+
+    # 16. Stage B: installer reaches pypi.org via egress-proxy and is blocked elsewhere
+    egress_run_id = f"selftest-egress-{uuid.uuid4().hex[:8]}"
+    proxy_url = settings.SANDBOX_EGRESS_PROXY_URL
+    egress_script = (
+        "import json, os, urllib.request\n"
+        "results = {}\n"
+        "for name, url in [\n"
+        "    ('pypi', 'https://pypi.org/simple/'),\n"
+        "    ('example', 'https://example.com/'),\n"
+        "    ('metadata', 'http://169.254.169.254/latest/meta-data/'),\n"
+        "    ('github', 'https://github.com/'),\n"
+        "]:\n"
+        "    try:\n"
+        "        req = urllib.request.Request(url, method='HEAD')\n"
+        "        with urllib.request.urlopen(req, timeout=5) as resp:\n"
+        "            results[name] = f'OK:{resp.status}'\n"
+        "    except Exception as exc:\n"
+        "        results[name] = f'BLOCKED:{type(exc).__name__}:{exc}'\n"
+        "print(json.dumps(results))\n"
+    )
+    egress_spec = ContainerSpec(
+        image=settings.SANDBOX_PYTHON_IMAGE,
+        name=f"agentic-selftest-egress-{egress_run_id}",
+        command=["python", "-c", egress_script],
+        user=EXPECTED_SANDBOX_USER,
+        working_dir="/tmp",
+        environment={
+            "HOME": "/tmp",
+            "HTTP_PROXY": proxy_url,
+            "HTTPS_PROXY": proxy_url,
+            "http_proxy": proxy_url,
+            "https_proxy": proxy_url,
+            "NO_PROXY": "",
+        },
+        labels={
+            LABEL_MANAGED: "true",
+            "agentic.kind": "deps-install",
+            LABEL_RUN_ID: egress_run_id,
+            LABEL_CREATED_AT: datetime.now(UTC).isoformat(),
+        },
+        network_mode=settings.SANDBOX_DEPS_NETWORK,
+        read_only=True,
+        privileged=False,
+        cap_drop=["ALL"],
+        security_opt=["no-new-privileges:true"],
+        tmpfs={"/tmp": "rw,noexec,nosuid,size=64m"},
+        mounts=[],
+        init=True,
+        mem_limit_bytes=128 * 1024 * 1024,
+        memswap_limit_bytes=128 * 1024 * 1024,
+        nano_cpus=500_000_000,
+        pids_limit=64,
+        ulimits=[],
+    )
+    egress_cid = backend.create_and_start_container(egress_spec)
+    try:
+        egress_exit = backend.wait_container(egress_cid, timeout_seconds=20.0)
+        egress_out, egress_err = backend.get_container_logs(egress_cid)
+        egress_json = (
+            json.loads(egress_out.decode("utf-8", errors="replace").strip().splitlines()[-1])
+            if egress_exit == 0 and egress_out.strip()
+            else {}
+        )
+        egress_ok = (
+            str(egress_json.get("pypi", "")).startswith("OK:")
+            and str(egress_json.get("example", "")).startswith("BLOCKED:")
+            and str(egress_json.get("metadata", "")).startswith("BLOCKED:")
+            and str(egress_json.get("github", "")).startswith("BLOCKED:")
+        )
+        results.append(
+            SelfTestCaseResult(
+                "deps_installer_egress_allowlist",
+                egress_ok,
+                json.dumps(egress_json)
+                if egress_json
+                else egress_err.decode("utf-8", errors="replace"),
+            )
+        )
+    except Exception as exc:
+        results.append(SelfTestCaseResult("deps_installer_egress_allowlist", False, str(exc)))
+    finally:
+        backend.remove_container(egress_cid, force=True)
+
+    # 17 & 18. Deps volume mounted read-only in network=none sandbox & removed on destroy
+    deps_run_id = f"selftest-deps-{uuid.uuid4().hex[:8]}"
+    deps_ws_vol = volume_name_for_run(deps_run_id)
+    deps_vol = deps_volume_name_for_run(deps_run_id)
+    now_iso = datetime.now(UTC).isoformat()
+    backend.create_volume(
+        deps_ws_vol,
+        labels={LABEL_MANAGED: "true", LABEL_RUN_ID: deps_run_id, LABEL_CREATED_AT: now_iso},
+    )
+    backend.create_volume(
+        deps_vol,
+        labels={LABEL_MANAGED: "true", LABEL_RUN_ID: deps_run_id, LABEL_CREATED_AT: now_iso},
+    )
+    deps_sbx_spec = manager._build_sandbox_spec(
+        run_id=deps_run_id,
+        task_id=task_id,
+        base_sha="0" * 40,
+        branch_name="agent/selftest-deps",
+        volume_name=deps_ws_vol,
+        created_at=datetime.now(UTC),
+        deps_volume_name=deps_vol,
+    )
+    deps_cid = backend.create_and_start_container(deps_sbx_spec)
+    try:
+        ro_exec = await manager._raw_exec_for_selftest(
+            deps_run_id,
+            [
+                "python",
+                "-c",
+                "import pathlib; pathlib.Path('/deps/pwn.txt').write_text('x')",
+            ],
+        )
+        net_exec = await manager._raw_exec_for_selftest(deps_run_id, ["python", "-c", net_script])
+        net_parsed = (
+            json.loads(net_exec.stdout.strip())
+            if net_exec.exit_code == 0 and net_exec.stdout.strip()
+            else []
+        )
+        ro_ok = ro_exec.exit_code != 0 and all(s != "CONNECTED" for _, s in net_parsed)
+        results.append(
+            SelfTestCaseResult(
+                "deps_volume_readonly_and_no_network",
+                ro_ok,
+                f"write_exit={ro_exec.exit_code} net={net_parsed}",
+            )
+        )
+    finally:
+        _ = deps_cid
+        await manager.destroy_sandbox(deps_run_id)
+
+    leftover_deps_v = backend.list_volumes(label_filters=[f"{LABEL_RUN_ID}={deps_run_id}"])
+    results.append(
+        SelfTestCaseResult(
+            "destroy_removes_deps_volume",
+            len(leftover_deps_v) == 0,
+            f"volumes={len(leftover_deps_v)}",
+        )
+    )
+
+    # 19. Reaper removes orphan deps volume
+    orphan_deps_run_id = f"selftest-odeps-{uuid.uuid4().hex[:8]}"
+    orphan_deps_vol = deps_volume_name_for_run(orphan_deps_run_id)
+    backend.create_volume(
+        orphan_deps_vol,
+        labels={
+            LABEL_MANAGED: "true",
+            LABEL_RUN_ID: orphan_deps_run_id,
+            LABEL_CREATED_AT: expired_ts,
+        },
+    )
+    deps_reap_report = await reap_expired_and_orphan_sandboxes(
+        backend,
+        max_lifetime_minutes=settings.SANDBOX_MAX_LIFETIME_MINUTES,
+        clean_all_orphans=False,
+    )
+    orphan_deps_left = backend.list_volumes(label_filters=[f"{LABEL_RUN_ID}={orphan_deps_run_id}"])
+    results.append(
+        SelfTestCaseResult(
+            "reaper_removes_orphan_deps_volume",
+            len(orphan_deps_left) == 0 and orphan_deps_vol in deps_reap_report.removed_volumes,
+            f"removed={len(deps_reap_report.removed_volumes)}",
         )
     )
 

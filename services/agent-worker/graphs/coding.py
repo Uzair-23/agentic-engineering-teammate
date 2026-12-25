@@ -784,104 +784,83 @@ def build_coding_nodes(
 
     async def finalize_coding_node(state: InvestigationState) -> dict[str, Any]:
         await _enter_coding_node("finalize_coding", state)
-        sandbox = _require_sandbox(ctx)
-        sandbox_run_id = state.get("sandbox_run_id")
-        try:
-            draft_raw = await _load_coding_artifact(
-                ctx.session_factory, str(state["candidate_edits_artifact_id"])
-            )
-            diff_raw = await _load_coding_artifact(
-                ctx.session_factory, str(state["code_diff_artifact_id"])
-            )
-            diff_meta = CodeDiffArtifactMetadata.model_validate(diff_raw)
-            edits = [FileEdit.model_validate(item) for item in (draft_raw.get("edits") or [])]
+        draft_raw = await _load_coding_artifact(
+            ctx.session_factory, str(state["candidate_edits_artifact_id"])
+        )
+        diff_raw = await _load_coding_artifact(
+            ctx.session_factory, str(state["code_diff_artifact_id"])
+        )
+        diff_meta = CodeDiffArtifactMetadata.model_validate(diff_raw)
+        edits = [FileEdit.model_validate(item) for item in (draft_raw.get("edits") or [])]
 
-            modified_files = [e.path for e in edits if e.operation == "modify"]
-            created_files = [e.path for e in edits if e.operation == "create"]
-            edits_summary = str(draft_raw.get("summary") or "")
-            bytes_written = sum(
-                len(e.content or "")
-                if e.operation == "create"
-                else sum(len(r.new_text) for r in (e.replacements or []))
-                for e in edits
-            )
-            retry_count = int(state.get("edit_retry_count") or 0)
-            edits_payload: dict[str, Any] = {
-                "edits": [e.model_dump(mode="json") for e in edits],
-                "summary": edits_summary,
-                "modified_files": modified_files,
-                "created_files": created_files,
-                "bytes_written": bytes_written,
-                "retry_count": retry_count,
-            }
-            edits_hash = compute_canonical_hash(edits_payload)
-            edits_meta = CodeEditsArtifactMetadata(
-                edits=edits,
-                summary=edits_summary,
-                modified_files=modified_files,
-                created_files=created_files,
-                bytes_written=bytes_written,
-                retry_count=retry_count,
-                content_hash=edits_hash,
-            )
-            edits_art_id = await _save_coding_artifact(
-                ctx.session_factory,
-                run_id=ctx.run_id,
-                artifact_type="code_edits",
-                name="code_edits",
-                metadata=edits_meta.model_dump(mode="json"),
-            )
+        modified_files = [e.path for e in edits if e.operation == "modify"]
+        created_files = [e.path for e in edits if e.operation == "create"]
+        edits_summary = str(draft_raw.get("summary") or "")
+        bytes_written = sum(
+            len(e.content or "")
+            if e.operation == "create"
+            else sum(len(r.new_text) for r in (e.replacements or []))
+            for e in edits
+        )
+        retry_count = int(state.get("edit_retry_count") or 0)
+        edits_payload: dict[str, Any] = {
+            "edits": [e.model_dump(mode="json") for e in edits],
+            "summary": edits_summary,
+            "modified_files": modified_files,
+            "created_files": created_files,
+            "bytes_written": bytes_written,
+            "retry_count": retry_count,
+        }
+        edits_hash = compute_canonical_hash(edits_payload)
+        edits_meta = CodeEditsArtifactMetadata(
+            edits=edits,
+            summary=edits_summary,
+            modified_files=modified_files,
+            created_files=created_files,
+            bytes_written=bytes_written,
+            retry_count=retry_count,
+            content_hash=edits_hash,
+        )
+        edits_art_id = await _save_coding_artifact(
+            ctx.session_factory,
+            run_id=ctx.run_id,
+            artifact_type="code_edits",
+            name="code_edits",
+            metadata=edits_meta.model_dump(mode="json"),
+        )
 
-            async with ctx.session_factory() as session:
-                task = (
-                    await session.execute(select(Task).where(Task.id == ctx.task_id))
-                ).scalar_one()
-                run = (
-                    await session.execute(select(TaskRun).where(TaskRun.id == ctx.run_id))
-                ).scalar_one()
-                task.status = TaskStatus.CODING
-                task.current_stage = "coding_complete"
-                run.status = TaskStatus.CODING
-                session.add(
-                    AgentEvent(
-                        run_id=ctx.run_id,
-                        agent="coding",
-                        event_type="coding_completed",
-                        payload={
-                            "code_edits_artifact_id": str(edits_art_id),
-                            "code_diff_artifact_id": state.get("code_diff_artifact_id"),
-                            "static_check_report_artifact_id": state.get(
-                                "static_check_report_artifact_id"
-                            ),
-                            "static_checks_passed": state.get("static_checks_passed"),
-                            "files_changed": diff_meta.files_changed,
-                        },
-                    )
-                )
-                await session.commit()
-
-            return {
-                "code_edits_artifact_id": str(edits_art_id),
-                "current_stage": "coding_complete",
-                "sandbox_active": False,
-            }
-        finally:
-            if sandbox_run_id:
-                try:
-                    destroyed = await sandbox.destroy_sandbox(sandbox_run_id)
-                except Exception:
-                    destroyed = False
-                ctx.active_sandbox_run_id = None
-                await ctx.audit.record_event(
-                    ctx.run_id,
+        async with ctx.session_factory() as session:
+            task = (await session.execute(select(Task).where(Task.id == ctx.task_id))).scalar_one()
+            run = (
+                await session.execute(select(TaskRun).where(TaskRun.id == ctx.run_id))
+            ).scalar_one()
+            task.status = TaskStatus.CODING
+            task.current_stage = "coding_complete"
+            run.status = TaskStatus.CODING
+            session.add(
+                AgentEvent(
+                    run_id=ctx.run_id,
                     agent="coding",
-                    event_type="sandbox_destroyed",
+                    event_type="coding_completed",
                     payload={
-                        "sandbox_run_id": sandbox_run_id,
-                        "destroyed": destroyed,
-                        "cleanup": "finalize_coding",
+                        "code_edits_artifact_id": str(edits_art_id),
+                        "code_diff_artifact_id": state.get("code_diff_artifact_id"),
+                        "static_check_report_artifact_id": state.get(
+                            "static_check_report_artifact_id"
+                        ),
+                        "static_checks_passed": state.get("static_checks_passed"),
+                        "files_changed": diff_meta.files_changed,
                     },
                 )
+            )
+            await session.commit()
+
+        # Sandbox stays alive through verification (destroyed in verification's finally block).
+        return {
+            "code_edits_artifact_id": str(edits_art_id),
+            "current_stage": "coding_complete",
+            "sandbox_active": True,
+        }
 
     return {
         "coding_entry": coding_entry_node,

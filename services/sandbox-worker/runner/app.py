@@ -33,6 +33,8 @@ from runner.schemas import (
     ExecResponse,
     ListFilesRequest,
     ReadFileRequest,
+    RunTestsRequest,
+    RunTestsResponse,
     SandboxResponse,
     SearchRequest,
 )
@@ -435,6 +437,38 @@ def create_app(
             exit_code=out.exit_code,
             oom_killed=out.oom_killed,
             timed_out=out.timed_out,
+        )
+        return out
+
+    @v1.post(
+        "/sandboxes/{run_id}/run-tests",
+        response_model=RunTestsResponse,
+        responses={
+            401: {"model": ErrorResponse},
+            404: {"model": ErrorResponse},
+            409: {"model": ErrorResponse},
+            413: {"model": ErrorResponse},
+            422: {"model": ErrorResponse},
+        },
+    )
+    async def run_tests_endpoint(
+        run_id: str,
+        body: RunTestsRequest,
+        mgr: ManagerDep,
+    ) -> RunTestsResponse:
+        started = time.monotonic()
+        out = await mgr.run_tests(run_id, body)
+        _LOGGER.info(
+            "sandbox_api_call",
+            run_id=run_id,
+            operation="run_tests",
+            mode=body.mode,
+            baseline=body.baseline,
+            duration_ms=round((time.monotonic() - started) * 1000.0, 2),
+            exit_code=out.exit_code,
+            oom_killed=out.oom_killed,
+            timed_out=out.timed_out,
+            xml_parsed=out.xml_parsed,
         )
         return out
 

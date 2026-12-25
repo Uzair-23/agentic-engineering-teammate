@@ -1164,8 +1164,8 @@ async def test_coding_crash_and_resume_without_second_sandbox(tmp_path: Path) ->
 
     assert resumed.current_stage == "coding_complete"
     assert len(server.create_calls) == 1
-    assert len(server.destroy_calls) == 1
-    assert not server.active_sandboxes
+    assert len(server.destroy_calls) == 0
+    assert len(server.active_sandboxes) == 1
 
 
 @pytest.mark.asyncio

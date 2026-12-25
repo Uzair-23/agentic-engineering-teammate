@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import re
 import time
@@ -17,8 +18,10 @@ from repo_tools.schemas import (
 )
 from repo_tools.security import is_ignored_dir, is_sensitive_path
 from shared_schemas.command_policy import CommandPolicyError, ensure_allowed_command
+from shared_schemas.testing import TestCounts, TestFailure
 
 from runner.config import SandboxManagerSettings
+from runner.deps_parser import is_requirement_file_path, parse_requirements_from_files
 from runner.docker_adapter import ContainerSpec, DockerBackend, ExecOutput
 from runner.exceptions import (
     SandboxCheckoutError,
@@ -28,6 +31,7 @@ from runner.exceptions import (
     SandboxEditError,
     SandboxError,
     SandboxNotFoundError,
+    SandboxStateMismatchError,
     SandboxTimeoutError,
     SandboxToolError,
     SandboxValidationError,
@@ -49,6 +53,14 @@ from runner.schemas import (
     DiffResponse,
     ExecResponse,
     ResourceUsageSnapshot,
+    RunTestsRequest,
+    RunTestsResponse,
+)
+from runner.test_runner import (
+    JUNIT_XML_FIXED_PATH,
+    build_pytest_argv,
+    parse_junit_xml,
+    parse_pytest_text_fallback,
 )
 
 _LOGGER = structlog.get_logger("sandbox_worker.runner.manager")
@@ -159,6 +171,18 @@ def volume_name_for_run(run_id: str) -> str:
     return f"agentic-ws-{safe}"
 
 
+def deps_volume_name_for_run(run_id: str) -> str:
+    """Derive deterministic Docker volume name for a run's third-party deps."""
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "-", run_id)
+    return f"agentic-deps-{safe}"
+
+
+def deps_installer_container_name_for_run(run_id: str) -> str:
+    """Derive deterministic Docker container name for a one-shot deps installer."""
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "-", run_id)
+    return f"agentic-deps-install-{safe}"
+
+
 def sandbox_container_name_for_run(run_id: str) -> str:
     """Derive deterministic Docker container name for a sandbox run."""
     safe = re.sub(r"[^A-Za-z0-9_.-]", "-", run_id)
@@ -262,13 +286,25 @@ class SandboxManager:
     def settings(self) -> SandboxManagerSettings:
         return self._settings
 
-    def _sandbox_environment(self) -> dict[str, str]:
+    def _sandbox_environment(
+        self,
+        *,
+        deps_mounted: bool = False,
+        has_src_layout: bool = False,
+    ) -> dict[str, str]:
+        py_paths: list[str] = []
+        if deps_mounted:
+            py_paths.append("/deps")
+        py_paths.append("/workspace")
+        if has_src_layout:
+            py_paths.append("/workspace/src")
         return {
             "PATH": "/opt/sandbox-venv/bin:/usr/local/bin:/usr/bin:/bin",
             "HOME": "/tmp",
             "LANG": "C.UTF-8",
             "LC_ALL": "C.UTF-8",
             "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONPATH": ":".join(py_paths),
             "GIT_CONFIG_GLOBAL": "/dev/null",
             "GIT_CONFIG_NOSYSTEM": "1",
             "RUFF_CACHE_DIR": "/tmp/.ruff_cache",
@@ -283,17 +319,39 @@ class SandboxManager:
         branch_name: str,
         volume_name: str,
         created_at: datetime,
+        deps_volume_name: str | None = None,
+        has_src_layout: bool = False,
     ) -> ContainerSpec:
         mem_bytes = self._settings.SANDBOX_MEMORY_MB * 1024 * 1024
         fsize_bytes = self._settings.SANDBOX_FSIZE_LIMIT_MB * 1024 * 1024
         nano_cpus = int(self._settings.SANDBOX_CPUS * 1_000_000_000)
+        mounts: list[dict[str, Any]] = [
+            {
+                "type": "volume",
+                "source": volume_name,
+                "target": "/workspace",
+                "read_only": False,
+            }
+        ]
+        if deps_volume_name is not None:
+            mounts.append(
+                {
+                    "type": "volume",
+                    "source": deps_volume_name,
+                    "target": "/deps",
+                    "read_only": True,
+                }
+            )
         return ContainerSpec(
             image=self._settings.SANDBOX_PYTHON_IMAGE,
             name=sandbox_container_name_for_run(run_id),
             command=["sleep", "infinity"],
             user=EXPECTED_SANDBOX_USER,
             working_dir="/workspace",
-            environment=self._sandbox_environment(),
+            environment=self._sandbox_environment(
+                deps_mounted=deps_volume_name is not None,
+                has_src_layout=has_src_layout,
+            ),
             labels={
                 LABEL_MANAGED: "true",
                 "agentic.kind": "sandbox",
@@ -309,14 +367,7 @@ class SandboxManager:
             cap_drop=["ALL"],
             security_opt=["no-new-privileges:true"],
             tmpfs={"/tmp": f"rw,noexec,nosuid,size={self._settings.SANDBOX_TMPFS_MB}m"},
-            mounts=[
-                {
-                    "type": "volume",
-                    "source": volume_name,
-                    "target": "/workspace",
-                    "read_only": False,
-                }
-            ],
+            mounts=mounts,
             init=True,
             mem_limit_bytes=mem_bytes,
             memswap_limit_bytes=mem_bytes,
@@ -533,6 +584,181 @@ class SandboxManager:
         finally:
             await asyncio.to_thread(self._docker.remove_container, container_id, force=True)
 
+    async def _inspect_manifest_files_in_volume(
+        self,
+        *,
+        run_id: str,
+        volume_name: str,
+        created_at: datetime,
+    ) -> tuple[dict[str, str], bool]:
+        """Read pyproject.toml / requirements*.txt and src/ layout without executing repo code."""
+        inspect_script = (
+            "import json, pathlib\n"
+            "ws = pathlib.Path('/workspace')\n"
+            "out = {}\n"
+            "req_dir = ws / 'requirements'\n"
+            "extra = sorted(req_dir.glob('*.txt')) if req_dir.is_dir() else []\n"
+            "for p in [ws / 'pyproject.toml', *sorted(ws.glob('requirements*.txt')), *extra]:\n"
+            "    if p.is_file() and not p.is_symlink() and p.stat().st_size <= 262144:\n"
+            "        key = p.relative_to(ws).as_posix()\n"
+            "        out[key] = p.read_text(encoding='utf-8', errors='replace')\n"
+            "print(json.dumps({'files': out, 'has_src': (ws / 'src').is_dir()}))\n"
+        )
+        spec = ContainerSpec(
+            image=self._settings.SANDBOX_PYTHON_IMAGE,
+            name=f"agentic-deps-inspect-{re.sub(r'[^A-Za-z0-9_.-]', '-', run_id)}",
+            command=["python", "-c", inspect_script],
+            user=EXPECTED_SANDBOX_USER,
+            working_dir="/workspace",
+            environment={"HOME": "/tmp", "PYTHONDONTWRITEBYTECODE": "1"},
+            labels={
+                LABEL_MANAGED: "true",
+                "agentic.kind": "deps-inspect",
+                LABEL_RUN_ID: run_id,
+                LABEL_CREATED_AT: created_at.isoformat(),
+            },
+            network_mode="none",
+            read_only=True,
+            privileged=False,
+            cap_drop=["ALL"],
+            security_opt=["no-new-privileges:true"],
+            tmpfs={"/tmp": f"rw,noexec,nosuid,size={self._settings.SANDBOX_TMPFS_MB}m"},
+            mounts=[
+                {
+                    "type": "volume",
+                    "source": volume_name,
+                    "target": "/workspace",
+                    "read_only": True,
+                }
+            ],
+            init=True,
+            mem_limit_bytes=256 * 1024 * 1024,
+            memswap_limit_bytes=256 * 1024 * 1024,
+            nano_cpus=int(self._settings.SANDBOX_CPUS * 1_000_000_000),
+            pids_limit=32,
+            ulimits=[
+                {"name": "nofile", "soft": 128, "hard": 128},
+                {"name": "nproc", "soft": 32, "hard": 32},
+            ],
+        )
+        cid = await asyncio.to_thread(self._docker.create_and_start_container, spec)
+        try:
+            exit_code = await asyncio.to_thread(
+                self._docker.wait_container, cid, timeout_seconds=15.0
+            )
+            stdout_b, _ = await asyncio.to_thread(self._docker.get_container_logs, cid)
+            if exit_code != 0 or not stdout_b.strip():
+                return {}, False
+            parsed = json.loads(stdout_b.decode("utf-8", errors="replace").splitlines()[-1])
+            files = {
+                k: v
+                for k, v in (parsed.get("files") or {}).items()
+                if is_requirement_file_path(k) and isinstance(v, str)
+            }
+            return files, bool(parsed.get("has_src"))
+        except Exception:
+            return {}, False
+        finally:
+            await asyncio.to_thread(self._docker.remove_container, cid, force=True)
+
+    async def _run_oneshot_deps_install(
+        self,
+        *,
+        run_id: str,
+        deps_volume_name: str,
+        requirements: list[str],
+        created_at: datetime,
+    ) -> None:
+        """Install wheels into per-run deps volume via egress-proxy only (--only-binary=:all:)."""
+        proxy_url = self._settings.SANDBOX_EGRESS_PROXY_URL
+        fsize_bytes = self._settings.SANDBOX_DEPS_MAX_MB * 1024 * 1024
+        spec = ContainerSpec(
+            image=self._settings.SANDBOX_PYTHON_IMAGE,
+            name=deps_installer_container_name_for_run(run_id),
+            command=[
+                "/usr/local/bin/python",
+                "-m",
+                "pip",
+                "install",
+                "--target",
+                "/deps",
+                "--only-binary=:all:",
+                "--no-input",
+                "--disable-pip-version-check",
+                *requirements,
+            ],
+            user=EXPECTED_SANDBOX_USER,
+            working_dir="/deps",
+            environment={
+                "PATH": "/usr/local/bin:/usr/bin:/bin",
+                "HOME": "/tmp",
+                "PIP_NO_CACHE_DIR": "1",
+                "HTTP_PROXY": proxy_url,
+                "HTTPS_PROXY": proxy_url,
+                "http_proxy": proxy_url,
+                "https_proxy": proxy_url,
+                "NO_PROXY": "",
+            },
+            labels={
+                LABEL_MANAGED: "true",
+                "agentic.kind": "deps-install",
+                LABEL_RUN_ID: run_id,
+                LABEL_CREATED_AT: created_at.isoformat(),
+            },
+            network_mode=self._settings.SANDBOX_DEPS_NETWORK,
+            read_only=True,
+            privileged=False,
+            cap_drop=["ALL"],
+            security_opt=["no-new-privileges:true"],
+            tmpfs={"/tmp": f"rw,noexec,nosuid,size={self._settings.SANDBOX_TMPFS_MB}m"},
+            mounts=[
+                {
+                    "type": "volume",
+                    "source": deps_volume_name,
+                    "target": "/deps",
+                    "read_only": False,
+                }
+            ],
+            init=True,
+            mem_limit_bytes=self._settings.SANDBOX_MEMORY_MB * 1024 * 1024,
+            memswap_limit_bytes=self._settings.SANDBOX_MEMORY_MB * 1024 * 1024,
+            nano_cpus=int(self._settings.SANDBOX_CPUS * 1_000_000_000),
+            pids_limit=self._settings.SANDBOX_PIDS_LIMIT,
+            ulimits=[
+                {
+                    "name": "nofile",
+                    "soft": self._settings.SANDBOX_NOFILE_LIMIT,
+                    "hard": self._settings.SANDBOX_NOFILE_LIMIT,
+                },
+                {
+                    "name": "nproc",
+                    "soft": self._settings.SANDBOX_PIDS_LIMIT,
+                    "hard": self._settings.SANDBOX_PIDS_LIMIT,
+                },
+                {"name": "fsize", "soft": fsize_bytes, "hard": fsize_bytes},
+            ],
+        )
+        cid = await asyncio.to_thread(self._docker.create_and_start_container, spec)
+        try:
+            exit_code = await asyncio.to_thread(
+                self._docker.wait_container,
+                cid,
+                timeout_seconds=self._settings.SANDBOX_DEPS_INSTALL_TIMEOUT_SECONDS,
+            )
+            stdout_b, stderr_b = await asyncio.to_thread(self._docker.get_container_logs, cid)
+            if exit_code != 0:
+                err_msg = (
+                    stderr_b.decode("utf-8", errors="replace").strip()
+                    or stdout_b.decode("utf-8", errors="replace").strip()
+                )
+                raise SandboxToolError(
+                    f"One-shot dependency install failed (exit {exit_code}): {err_msg[:500]}",
+                    error_code="DEPS_INSTALL_FAILED",
+                    http_status=422,
+                )
+        finally:
+            await asyncio.to_thread(self._docker.remove_container, cid, force=True)
+
     async def _launch_and_audit_sandbox(
         self,
         *,
@@ -541,6 +767,8 @@ class SandboxManager:
         base_sha: str,
         volume_name: str,
         created_at: datetime,
+        deps_volume_name: str | None = None,
+        has_src_layout: bool = False,
     ) -> SandboxInfo:
         branch_name = derive_branch_name(task_id, run_id)
         spec = self._build_sandbox_spec(
@@ -550,6 +778,8 @@ class SandboxManager:
             branch_name=branch_name,
             volume_name=volume_name,
             created_at=created_at,
+            deps_volume_name=deps_volume_name,
+            has_src_layout=has_src_layout,
         )
         container_id = await asyncio.to_thread(self._docker.create_and_start_container, spec)
 
@@ -560,6 +790,7 @@ class SandboxManager:
             expected_volume_name=volume_name,
             expected_run_id=run_id,
             expected_image=self._settings.SANDBOX_PYTHON_IMAGE,
+            expected_deps_volume_name=deps_volume_name,
         )
 
         # Create the task/run branch from base_sha with hooks and fsmonitor disabled.
@@ -657,13 +888,43 @@ class SandboxManager:
                 token=token,
                 created_at=created_at,
             )
+            deps_volume_name: str | None = None
+            has_src_layout = False
+            if self._settings.SANDBOX_DEPENDENCY_INSTALL_ENABLED:
+                manifest_files, has_src_layout = await self._inspect_manifest_files_in_volume(
+                    run_id=clean_run_id,
+                    volume_name=volume_name,
+                    created_at=created_at,
+                )
+                requirements = parse_requirements_from_files(manifest_files)
+                if requirements:
+                    deps_volume_name = deps_volume_name_for_run(clean_run_id)
+                    await asyncio.to_thread(
+                        self._docker.create_volume,
+                        deps_volume_name,
+                        labels={
+                            LABEL_MANAGED: "true",
+                            LABEL_RUN_ID: clean_run_id,
+                            LABEL_CREATED_AT: created_at.isoformat(),
+                        },
+                    )
+                    await self._run_oneshot_deps_install(
+                        run_id=clean_run_id,
+                        deps_volume_name=deps_volume_name,
+                        requirements=requirements,
+                        created_at=created_at,
+                    )
             info = await self._launch_and_audit_sandbox(
                 run_id=clean_run_id,
                 task_id=clean_task_id,
                 base_sha=clean_sha,
                 volume_name=volume_name,
                 created_at=created_at,
+                deps_volume_name=deps_volume_name,
+                has_src_layout=has_src_layout,
             )
+            if deps_volume_name is not None:
+                await self.enforce_deps_size_limit(clean_run_id, info.container_id)
         except Exception:
             await self.destroy_sandbox(clean_run_id)
             raise
@@ -803,6 +1064,7 @@ class SandboxManager:
         for fallback_name in (
             sandbox_container_name_for_run(clean_run_id),
             checkout_container_name_for_run(clean_run_id),
+            deps_installer_container_name_for_run(clean_run_id),
         ):
             await asyncio.to_thread(self._docker.remove_container, fallback_name, force=True)
 
@@ -818,6 +1080,11 @@ class SandboxManager:
         await asyncio.to_thread(
             self._docker.remove_volume,
             volume_name_for_run(clean_run_id),
+            force=True,
+        )
+        await asyncio.to_thread(
+            self._docker.remove_volume,
+            deps_volume_name_for_run(clean_run_id),
             force=True,
         )
 
@@ -930,6 +1197,29 @@ class SandboxManager:
                 f"Workspace size ({size_bytes} bytes) exceeded "
                 f"SANDBOX_MAX_WORKSPACE_MB={self._settings.SANDBOX_MAX_WORKSPACE_MB}; "
                 "sandbox destroyed"
+            )
+        return size_bytes
+
+    async def enforce_deps_size_limit(self, run_id: str, container_id: str) -> int:
+        """Destroy sandbox and raise if /deps exceeds SANDBOX_DEPS_MAX_MB."""
+        out = await asyncio.to_thread(
+            self._docker.exec_in_container,
+            container_id,
+            ["du", "-sb", "/deps"],
+            user=EXPECTED_SANDBOX_USER,
+            workdir="/workspace",
+        )
+        size_bytes = 0
+        if out.exit_code == 0:
+            first_token = out.stdout.decode("utf-8", errors="replace").strip().split(maxsplit=1)
+            if first_token and first_token[0].isdigit():
+                size_bytes = int(first_token[0])
+        max_bytes = self._settings.SANDBOX_DEPS_MAX_MB * 1024 * 1024
+        if size_bytes > max_bytes:
+            await self.destroy_sandbox(run_id)
+            raise SandboxWorkspaceLimitError(
+                f"Deps volume size ({size_bytes} bytes) exceeded "
+                f"SANDBOX_DEPS_MAX_MB={self._settings.SANDBOX_DEPS_MAX_MB}; sandbox destroyed"
             )
         return size_bytes
 
@@ -1262,3 +1552,320 @@ class SandboxManager:
             truncated=truncated,
             resource_usage=resource_usage,
         )
+
+    def _git_prefix(self) -> list[str]:
+        return [
+            "git",
+            "-C",
+            "/workspace",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+        ]
+
+    async def _compute_workspace_diff_hash(self, info: SandboxInfo) -> str:
+        """Compute deterministic SHA-256 hash of `git diff <base_sha>` in /workspace."""
+        git_prefix = self._git_prefix()
+        untracked_out = await asyncio.to_thread(
+            self._docker.exec_in_container,
+            info.container_id,
+            [*git_prefix, "ls-files", "--others", "--exclude-standard", "-z"],
+            user=EXPECTED_SANDBOX_USER,
+            workdir="/workspace",
+        )
+        if untracked_out.exit_code == 0 and untracked_out.stdout:
+            safe_untracked = [
+                p
+                for p in untracked_out.stdout.decode("utf-8", errors="replace").split("\x00")
+                if p and _is_safe_untracked_diff_path(p)
+            ]
+            if safe_untracked:
+                await asyncio.to_thread(
+                    self._docker.exec_in_container,
+                    info.container_id,
+                    [*git_prefix, "add", "-N", "--", *safe_untracked],
+                    user=EXPECTED_SANDBOX_USER,
+                    workdir="/workspace",
+                )
+
+        diff_out = await asyncio.to_thread(
+            self._docker.exec_in_container,
+            info.container_id,
+            [*git_prefix, "diff", info.base_sha],
+            user=EXPECTED_SANDBOX_USER,
+            workdir="/workspace",
+        )
+        if diff_out.exit_code != 0:
+            err = diff_out.stderr.decode("utf-8", errors="replace").strip()
+            raise SandboxToolError(f"git diff failed: {err}", http_status=500)
+        return hashlib.sha256(diff_out.stdout).hexdigest()
+
+    async def _stash_workspace_for_baseline(self, info: SandboxInfo) -> bool:
+        """Stash any modified/untracked changes so baseline runs on unmodified base_sha."""
+        git_prefix = self._git_prefix()
+        status_out = await asyncio.to_thread(
+            self._docker.exec_in_container,
+            info.container_id,
+            [*git_prefix, "status", "--porcelain"],
+            user=EXPECTED_SANDBOX_USER,
+            workdir="/workspace",
+        )
+        if status_out.exit_code != 0:
+            err = status_out.stderr.decode("utf-8", errors="replace").strip()
+            raise SandboxToolError(f"git status failed before baseline: {err}", http_status=500)
+        if not status_out.stdout.strip():
+            return False
+
+        stash_out = await asyncio.to_thread(
+            self._docker.exec_in_container,
+            info.container_id,
+            [*git_prefix, "stash", "push", "--include-untracked", "-m", "agentic-baseline"],
+            user=EXPECTED_SANDBOX_USER,
+            workdir="/workspace",
+        )
+        if stash_out.exit_code != 0:
+            err = stash_out.stderr.decode("utf-8", errors="replace").strip()
+            raise SandboxToolError(f"git stash failed before baseline: {err}", http_status=500)
+        return True
+
+    async def _restore_workspace_after_baseline(
+        self,
+        info: SandboxInfo,
+        *,
+        stashed: bool,
+    ) -> None:
+        """Clean any baseline artifacts and restore stashed modifications."""
+        git_prefix = self._git_prefix()
+        reset_out = await asyncio.to_thread(
+            self._docker.exec_in_container,
+            info.container_id,
+            [*git_prefix, "reset", "--hard", info.base_sha],
+            user=EXPECTED_SANDBOX_USER,
+            workdir="/workspace",
+        )
+        if reset_out.exit_code != 0:
+            err = reset_out.stderr.decode("utf-8", errors="replace").strip()
+            raise SandboxToolError(f"git reset failed after baseline: {err}", http_status=500)
+
+        await asyncio.to_thread(
+            self._docker.exec_in_container,
+            info.container_id,
+            [*git_prefix, "clean", "-fd"],
+            user=EXPECTED_SANDBOX_USER,
+            workdir="/workspace",
+        )
+
+        if stashed:
+            pop_out = await asyncio.to_thread(
+                self._docker.exec_in_container,
+                info.container_id,
+                [*git_prefix, "stash", "pop"],
+                user=EXPECTED_SANDBOX_USER,
+                workdir="/workspace",
+            )
+            if pop_out.exit_code != 0:
+                err = pop_out.stderr.decode("utf-8", errors="replace").strip()
+                raise SandboxToolError(
+                    f"git stash pop failed after baseline: {err}",
+                    http_status=500,
+                )
+
+    async def _exec_pytest_in_container(
+        self,
+        info: SandboxInfo,
+        *,
+        argv: list[str],
+        display_cmd: str,
+        timeout_seconds: float,
+    ) -> RunTestsResponse:
+        # Remove any stale JUnit XML from a previous test run before executing.
+        await asyncio.to_thread(
+            self._docker.exec_in_container,
+            info.container_id,
+            ["rm", "-f", JUNIT_XML_FIXED_PATH],
+            user=EXPECTED_SANDBOX_USER,
+            workdir="/workspace",
+        )
+
+        before_oom_kill, before_oom = await self._read_cgroup_oom_counters(info.container_id)
+        started = time.monotonic()
+
+        try:
+            exec_out: ExecOutput = await asyncio.wait_for(
+                asyncio.to_thread(
+                    self._docker.exec_in_container,
+                    info.container_id,
+                    argv,
+                    user=EXPECTED_SANDBOX_USER,
+                    workdir="/workspace",
+                ),
+                timeout=timeout_seconds,
+            )
+        except TimeoutError:
+            duration_s = round(time.monotonic() - started, 3)
+            await self.destroy_sandbox(info.run_id)
+            return RunTestsResponse(
+                command=display_cmd,
+                argv=argv,
+                exit_code=124,
+                duration_s=duration_s,
+                oom_killed=False,
+                timed_out=True,
+                sandbox_destroyed=True,
+                output_truncated=False,
+                stdout="",
+                stderr=(
+                    f"Test run timed out after {timeout_seconds:.1f}s; "
+                    "process group killed and sandbox destroyed."
+                ),
+            )
+
+        duration_s = round(time.monotonic() - started, 3)
+
+        oom_killed = False
+        try:
+            inspect_after = await asyncio.to_thread(
+                self._docker.inspect_container, info.container_id
+            )
+            if bool((inspect_after.get("State") or {}).get("OOMKilled")):
+                oom_killed = True
+        except Exception:
+            pass
+
+        if not oom_killed:
+            after_oom_kill, after_oom = await self._read_cgroup_oom_counters(info.container_id)
+            if after_oom_kill > before_oom_kill or (
+                after_oom > before_oom and exec_out.exit_code == 137
+            ):
+                oom_killed = True
+
+        resource_usage = ResourceUsageSnapshot()
+        try:
+            raw_stats = await asyncio.to_thread(self._docker.container_stats, info.container_id)
+            resource_usage = _extract_resource_usage(raw_stats)
+        except Exception:
+            pass
+
+        await self.enforce_workspace_size_limit(info.run_id, info.container_id)
+
+        stdout_text, stderr_text, output_truncated = _truncate_output_streams(
+            exec_out.stdout,
+            exec_out.stderr,
+            max_total_bytes=self._settings.SANDBOX_OUTPUT_MAX_KB * 1024,
+        )
+
+        # Read JUnit XML ONLY from the single fixed tmpfs path.
+        xml_parsed = False
+        counts: TestCounts | None = None
+        failures: list[TestFailure] = []
+        truncated_failures_count = 0
+        try:
+            xml_out = await asyncio.to_thread(
+                self._docker.exec_in_container,
+                info.container_id,
+                ["cat", JUNIT_XML_FIXED_PATH],
+                user=EXPECTED_SANDBOX_USER,
+                workdir="/workspace",
+            )
+            if xml_out.exit_code == 0 and xml_out.stdout.strip():
+                raw_xml = xml_out.stdout[: 2 * 1024 * 1024].decode("utf-8", errors="replace")
+                counts, failures, truncated_failures_count = parse_junit_xml(raw_xml)
+                xml_parsed = True
+        except Exception:
+            xml_parsed = False
+        finally:
+            await asyncio.to_thread(
+                self._docker.exec_in_container,
+                info.container_id,
+                ["rm", "-f", JUNIT_XML_FIXED_PATH],
+                user=EXPECTED_SANDBOX_USER,
+                workdir="/workspace",
+            )
+
+        if not xml_parsed or counts is None:
+            full_stdout = exec_out.stdout.decode("utf-8", errors="replace")
+            full_stderr = exec_out.stderr.decode("utf-8", errors="replace")
+            counts, failures, truncated_failures_count = parse_pytest_text_fallback(
+                full_stdout, full_stderr
+            )
+
+        return RunTestsResponse(
+            command=display_cmd,
+            argv=argv,
+            exit_code=exec_out.exit_code,
+            duration_s=duration_s,
+            oom_killed=oom_killed,
+            timed_out=False,
+            sandbox_destroyed=False,
+            output_truncated=output_truncated,
+            stdout=stdout_text,
+            stderr=stderr_text,
+            resource_usage=resource_usage,
+            counts=counts,
+            failures=failures,
+            truncated_failures_count=truncated_failures_count,
+            xml_parsed=xml_parsed,
+        )
+
+    async def run_tests(self, run_id: str, request: RunTestsRequest) -> RunTestsResponse:
+        """Execute pytest from fixed templates with JUnit XML & optional baseline restore."""
+        argv, display_cmd = build_pytest_argv(
+            scope=request.scope,
+            mode=request.mode,
+            test_ids=request.test_ids,
+        )
+        info = await self.get_sandbox(run_id)
+        timeout_seconds = (
+            self._settings.TEST_BROAD_TIMEOUT_SECONDS
+            if request.mode == "broad"
+            else self._settings.TEST_RELEVANT_TIMEOUT_SECONDS
+        )
+
+        if not request.baseline:
+            return await self._exec_pytest_in_container(
+                info,
+                argv=argv,
+                display_cmd=display_cmd,
+                timeout_seconds=timeout_seconds,
+            )
+
+        diff_hash_before = await self._compute_workspace_diff_hash(info)
+        stashed = await self._stash_workspace_for_baseline(info)
+        response: RunTestsResponse | None = None
+        restore_error: Exception | None = None
+
+        try:
+            response = await self._exec_pytest_in_container(
+                info,
+                argv=argv,
+                display_cmd=display_cmd,
+                timeout_seconds=timeout_seconds,
+            )
+        finally:
+            sandbox_destroyed = response is not None and response.sandbox_destroyed
+            if not sandbox_destroyed:
+                try:
+                    await self._restore_workspace_after_baseline(info, stashed=stashed)
+                    diff_hash_after = await self._compute_workspace_diff_hash(info)
+                    if diff_hash_after != diff_hash_before:
+                        restore_error = SandboxStateMismatchError(
+                            "Baseline restore altered workspace diff hash: "
+                            f"before={diff_hash_before}, after={diff_hash_after}"
+                        )
+                    elif response is not None:
+                        response = response.model_copy(
+                            update={
+                                "diff_hash_before": diff_hash_before,
+                                "diff_hash_after": diff_hash_after,
+                            }
+                        )
+                except Exception as exc:
+                    if restore_error is None:
+                        restore_error = exc
+
+        if restore_error is not None:
+            raise restore_error
+
+        assert response is not None
+        return response

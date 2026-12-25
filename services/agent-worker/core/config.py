@@ -126,6 +126,10 @@ class WorkerSettings(BaseSettings):
     SANDBOX_MANAGER_URL: Annotated[AnyHttpUrl | None, BeforeValidator(_empty_to_none)] = None
     SANDBOX_API_TOKEN: Annotated[SecretStr | None, BeforeValidator(_empty_to_none)] = None
     SANDBOX_CLIENT_TIMEOUT_SECONDS: float = Field(default=130.0, gt=0.0)
+    SANDBOX_DEPENDENCY_INSTALL_ENABLED: bool = False
+    TEST_RELEVANT_TIMEOUT_SECONDS: float = Field(default=120.0, gt=0.0, le=1800.0)
+    TEST_BROAD_TIMEOUT_SECONDS: float = Field(default=300.0, gt=0.0, le=1800.0)
+    TEST_BROAD_MAX_TESTS: int = Field(default=500, ge=1, le=10000)
 
     ENVIRONMENT: Annotated[Environment, BeforeValidator(_normalize_lower)] = "development"
     LOG_LEVEL: Annotated[LogLevel, BeforeValidator(_normalize_upper)] = "INFO"

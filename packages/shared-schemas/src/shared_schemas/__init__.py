@@ -42,6 +42,15 @@ from shared_schemas.plan import (
     PlanValidationResult,
     compute_plan_hash,
 )
+from shared_schemas.testing import (
+    EnvironmentFailureKind,
+    FailureOrigin,
+    TestClassification,
+    TestCounts,
+    TestFailure,
+    TestPhase,
+    TestRunResult,
+)
 
 __all__ = [
     "ALLOWED_PYTEST_BOOLEAN_FLAGS",
@@ -52,6 +61,8 @@ __all__ = [
     "CommandPolicyError",
     "CommandValidationResult",
     "EditOperation",
+    "EnvironmentFailureKind",
+    "FailureOrigin",
     "FileEdit",
     "GeneratedEditsBatch",
     "ImplementationPlan",
@@ -72,6 +83,11 @@ __all__ = [
     "RelevantFile",
     "StaticCheckEntry",
     "StaticCheckReport",
+    "TestClassification",
+    "TestCounts",
+    "TestFailure",
+    "TestPhase",
+    "TestRunResult",
     "TextReplacement",
     "compute_canonical_hash",
     "compute_plan_hash",

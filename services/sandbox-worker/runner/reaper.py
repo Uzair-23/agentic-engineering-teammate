@@ -72,7 +72,12 @@ def reap_expired_and_orphan_sandboxes_sync(
         created_at = _parse_created_at(labels, attrs.get("Created"))
 
         is_expired = created_at is None or (current_time - created_at) > max_age
-        is_leftover_checkout = clean_all_orphans and kind in {"checkout", "selftest-seed"}
+        is_leftover_checkout = clean_all_orphans and kind in {
+            "checkout",
+            "selftest-seed",
+            "deps-install",
+            "deps-inspect",
+        }
 
         if is_expired or is_leftover_checkout:
             if cid:

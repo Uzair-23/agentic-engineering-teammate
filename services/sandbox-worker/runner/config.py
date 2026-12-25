@@ -60,7 +60,16 @@ class SandboxManagerSettings(BaseSettings):
     SANDBOX_MEMORY_MB: int = Field(default=1024, ge=64, le=16384)
     SANDBOX_PIDS_LIMIT: int = Field(default=128, ge=8, le=4096)
     SANDBOX_COMMAND_TIMEOUT_SECONDS: float = Field(default=120.0, gt=0.0, le=1800.0)
-    SANDBOX_MAX_LIFETIME_MINUTES: int = Field(default=20, ge=1, le=240)
+    SANDBOX_MAX_LIFETIME_MINUTES: int = Field(default=30, ge=1, le=240)
+    TEST_RELEVANT_TIMEOUT_SECONDS: float = Field(default=120.0, gt=0.0, le=1800.0)
+    TEST_BROAD_TIMEOUT_SECONDS: float = Field(default=300.0, gt=0.0, le=1800.0)
+    TEST_BROAD_MAX_TESTS: int = Field(default=500, ge=1, le=10000)
+
+    SANDBOX_DEPENDENCY_INSTALL_ENABLED: bool = False
+    SANDBOX_DEPS_NETWORK: str = "dep_egress_internal"
+    SANDBOX_EGRESS_PROXY_URL: str = "http://egress-proxy:3128"
+    SANDBOX_DEPS_MAX_MB: int = Field(default=256, ge=16, le=4096)
+    SANDBOX_DEPS_INSTALL_TIMEOUT_SECONDS: float = Field(default=120.0, gt=0.0, le=600.0)
     SANDBOX_MAX_WORKSPACE_MB: int = Field(default=500, ge=10, le=10240)
     SANDBOX_MAX_CONCURRENT: int = Field(default=2, ge=1, le=32)
     SANDBOX_OUTPUT_MAX_KB: int = Field(default=64, ge=1, le=4096)

@@ -4,6 +4,7 @@ from datetime import datetime
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+from shared_schemas.testing import TestCounts, TestFailure
 
 
 class ErrorResponse(BaseModel):
@@ -160,3 +161,47 @@ class ExecResponse(BaseModel):
     sandbox_destroyed: bool = False
     truncated: bool = False
     resource_usage: ResourceUsageSnapshot
+
+
+TestRunnerMode = Literal["relevant", "broad", "rerun_failed"]
+
+
+class RunTestsRequest(BaseModel):
+    """Structured request for POST /v1/sandboxes/{run_id}/run-tests (no free-form commands)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    scope: list[str] | Literal["all"]
+    mode: TestRunnerMode
+    test_ids: list[str] | None = None
+    baseline: bool = False
+
+    @model_validator(mode="after")
+    def _validate_request(self) -> RunTestsRequest:
+        if isinstance(self.scope, list) and len(self.scope) == 0:
+            raise ValueError("scope list must not be empty")
+        if self.mode == "rerun_failed" and not self.test_ids:
+            raise ValueError("test_ids must be non-empty when mode is 'rerun_failed'")
+        return self
+
+
+class RunTestsResponse(BaseModel):
+    """Raw structured test execution response returned by sandbox-manager."""
+
+    command: str
+    argv: list[str]
+    exit_code: int
+    duration_s: float = Field(ge=0.0)
+    oom_killed: bool = False
+    timed_out: bool = False
+    sandbox_destroyed: bool = False
+    output_truncated: bool = False
+    stdout: str = ""
+    stderr: str = ""
+    resource_usage: ResourceUsageSnapshot = Field(default_factory=ResourceUsageSnapshot)
+    counts: TestCounts = Field(default_factory=TestCounts)
+    failures: list[TestFailure] = Field(default_factory=list)
+    truncated_failures_count: int = Field(default=0, ge=0)
+    xml_parsed: bool = False
+    diff_hash_before: str | None = None
+    diff_hash_after: str | None = None

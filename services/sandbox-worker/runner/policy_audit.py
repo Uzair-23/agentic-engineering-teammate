@@ -41,6 +41,7 @@ def audit_container_policy(
     expected_volume_name: str,
     expected_run_id: str,
     expected_image: str | None = None,
+    expected_deps_volume_name: str | None = None,
 ) -> list[str]:
     """Inspect a container's Docker attributes and enforce all sandbox security invariants.
 
@@ -130,31 +131,52 @@ def audit_container_policy(
             if required_opt not in tmp_opts:
                 violations.append(f"/tmp tmpfs missing required option {required_opt!r}")
 
-    if not isinstance(mounts, list) or len(mounts) != 1:
-        violations.append(f"Expected exactly 1 mount (/workspace volume), got {mounts!r}")
+    expected_mount_count = 2 if expected_deps_volume_name is not None else 1
+    if not isinstance(mounts, list) or len(mounts) != expected_mount_count:
+        violations.append(f"Expected {expected_mount_count} mount(s), got {mounts!r}")
     else:
-        mount = mounts[0]
-        if not isinstance(mount, dict):
-            violations.append("Invalid mount inspection payload")
-        else:
-            if mount.get("Type") != "volume":
-                violations.append(f"Mount type must be 'volume', got {mount.get('Type')!r}")
-            if mount.get("Name") != expected_volume_name:
-                violations.append(
-                    f"Mount volume mismatch: expected {expected_volume_name!r}, "
-                    f"got {mount.get('Name')!r}"
-                )
-            if mount.get("Destination") != "/workspace":
-                violations.append(
-                    f"Mount destination must be '/workspace', got {mount.get('Destination')!r}"
-                )
-            if mount.get("RW") is not True:
-                violations.append("Workspace volume mount must be writable")
+        by_dest: dict[str, dict[str, Any]] = {}
+        for mount in mounts:
+            if not isinstance(mount, dict):
+                violations.append("Invalid mount inspection payload")
+                continue
             for forbidden in ("/var/run/docker.sock", "docker.sock", "/run/secrets"):
                 src = str(mount.get("Source") or "")
                 dst = str(mount.get("Destination") or "")
                 if forbidden in src or forbidden in dst:
                     violations.append(f"Forbidden mount detected: {forbidden}")
+            by_dest[str(mount.get("Destination") or "")] = mount
+
+        ws_mount = by_dest.get("/workspace")
+        if ws_mount is None:
+            violations.append("Missing required '/workspace' volume mount")
+        else:
+            if ws_mount.get("Type") != "volume":
+                violations.append(f"Mount type must be 'volume', got {ws_mount.get('Type')!r}")
+            if ws_mount.get("Name") != expected_volume_name:
+                violations.append(
+                    f"Mount volume mismatch: expected {expected_volume_name!r}, "
+                    f"got {ws_mount.get('Name')!r}"
+                )
+            if ws_mount.get("RW") is not True:
+                violations.append("Workspace volume mount must be writable")
+
+        if expected_deps_volume_name is not None:
+            deps_mount = by_dest.get("/deps")
+            if deps_mount is None:
+                violations.append("Missing required '/deps' read-only volume mount")
+            else:
+                if deps_mount.get("Type") != "volume":
+                    violations.append(
+                        f"Deps mount type must be 'volume', got {deps_mount.get('Type')!r}"
+                    )
+                if deps_mount.get("Name") != expected_deps_volume_name:
+                    violations.append(
+                        f"Deps mount volume mismatch: expected {expected_deps_volume_name!r}, "
+                        f"got {deps_mount.get('Name')!r}"
+                    )
+                if deps_mount.get("RW") is not False:
+                    violations.append("Deps volume mount MUST be read-only (RW=False)")
 
     env_list = config.get("Env") or []
     for raw_entry in env_list:

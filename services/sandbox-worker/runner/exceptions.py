@@ -78,6 +78,13 @@ class SandboxOOMError(SandboxError):
     http_status = 500
 
 
+class SandboxStateMismatchError(SandboxError):
+    """Raised when sandbox workspace diff hash does not match expected state."""
+
+    error_code = "SANDBOX_STATE_MISMATCH"
+    http_status = 409
+
+
 class SandboxCommandPolicyError(SandboxError):
     """Raised when an exec command violates the strict command allowlist."""
 

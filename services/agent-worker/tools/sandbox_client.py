@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import time
 from datetime import datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID
 
 import httpx
@@ -15,6 +15,7 @@ from repo_tools.schemas import (
 )
 from shared_schemas.coding import FileEdit
 from shared_schemas.command_policy import CommandPolicyError, ensure_allowed_command
+from shared_schemas.testing import TestCounts, TestFailure
 
 if TYPE_CHECKING:
     from worker.audit import AuditRecorder
@@ -93,6 +94,10 @@ class SandboxUnavailableError(SandboxClientError):
     """Raised when sandbox-manager is unreachable or returns 5xx/429."""
 
 
+class SandboxStateMismatchError(SandboxClientError):
+    """Raised when sandbox diff hash does not match expected stored state."""
+
+
 class SandboxMetadata(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
@@ -167,6 +172,28 @@ class AllowedCommandResult(BaseModel):
     sandbox_destroyed: bool = False
     truncated: bool = False
     resource_usage: ResourceUsage = Field(default_factory=ResourceUsage)
+
+
+class RunTestsClientResult(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    command: str
+    argv: list[str] = Field(default_factory=list)
+    exit_code: int
+    duration_s: float = Field(ge=0.0)
+    oom_killed: bool = False
+    timed_out: bool = False
+    sandbox_destroyed: bool = False
+    output_truncated: bool = False
+    stdout: str = ""
+    stderr: str = ""
+    resource_usage: ResourceUsage = Field(default_factory=ResourceUsage)
+    counts: TestCounts = Field(default_factory=TestCounts)
+    failures: list[TestFailure] = Field(default_factory=list)
+    truncated_failures_count: int = Field(default=0, ge=0)
+    xml_parsed: bool = False
+    diff_hash_before: str | None = None
+    diff_hash_after: str | None = None
 
 
 class SandboxClient:
@@ -295,6 +322,8 @@ class SandboxClient:
             return SandboxCommandPolicyError(message, error_code=error_code, status_code=status)
         if error_code in {"SECURITY_ERROR"}:
             return SandboxScopeViolationError(message, error_code=error_code, status_code=status)
+        if error_code == "SANDBOX_STATE_MISMATCH":
+            return SandboxStateMismatchError(message, error_code=error_code, status_code=status)
         if status in {429, 502, 503, 504} or status >= 500:
             return SandboxUnavailableError(
                 message, error_code=error_code, status_code=status, details=details
@@ -673,5 +702,62 @@ class SandboxClient:
             exit_code=out.exit_code,
             resource_usage=usage_dict,
             output_truncated=out.truncated,
+        )
+        return out
+
+    async def run_tests(
+        self,
+        run_id: str,
+        *,
+        scope: list[str] | Literal["all"],
+        mode: Literal["relevant", "broad", "rerun_failed"],
+        test_ids: list[str] | None = None,
+        baseline: bool = False,
+    ) -> RunTestsClientResult:
+        """Execute fixed-template pytest via POST /v1/sandboxes/{run_id}/run-tests."""
+        started = time.perf_counter()
+        payload: dict[str, Any] = {
+            "scope": scope,
+            "mode": mode,
+            "baseline": baseline,
+        }
+        if test_ids is not None:
+            payload["test_ids"] = test_ids
+
+        try:
+            raw = await self._request(
+                "POST",
+                f"/v1/sandboxes/{run_id}/run-tests",
+                json_body=payload,
+            )
+            out = RunTestsClientResult.model_validate(raw)
+        except SandboxClientError as exc:
+            await self._record_tool(
+                run_id,
+                tool_name="run_tests",
+                operation=f"run_tests:{mode}",
+                target_paths=scope if isinstance(scope, list) else None,
+                status="failed",
+                duration_ms=int((time.perf_counter() - started) * 1000),
+                stderr=str(exc),
+                error_code=exc.error_code,
+            )
+            raise
+
+        usage_dict = out.resource_usage.model_dump(mode="json")
+        duration_ms = int(out.duration_s * 1000) or int((time.perf_counter() - started) * 1000)
+        await self._record_tool(
+            run_id,
+            tool_name="run_tests",
+            operation=f"run_tests:{mode}",
+            command=out.command,
+            target_paths=scope if isinstance(scope, list) else None,
+            status="succeeded" if out.exit_code == 0 and not out.timed_out else "failed",
+            duration_ms=duration_ms,
+            stdout=out.stdout,
+            stderr=out.stderr,
+            exit_code=out.exit_code,
+            resource_usage=usage_dict,
+            output_truncated=out.output_truncated,
         )
         return out
