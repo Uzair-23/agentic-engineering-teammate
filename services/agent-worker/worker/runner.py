@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -98,6 +99,9 @@ class PipelineResult:
         "ready_for_review",
         "needs_human_review",
         "needs_clarification",
+        "await_final_review",
+        "pr_created",
+        "pr_retry_available",
     ]
     task_status: TaskStatus = TaskStatus.ANALYZING
     failure_reason: str | None = None
@@ -123,6 +127,8 @@ class WorkerExecutionContext:
     current_stage: str = "analyzing"
     sandbox_client: SandboxClient | None = None
     active_sandbox_run_id: str | None = None
+    github_write_client: GitHubClient | None = None
+    publish_sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep
 
 
 CheckoutFn = Callable[..., Awaitable[CheckoutReport]]
@@ -159,6 +165,7 @@ def _build_github_client(settings: WorkerSettings) -> GitHubClient:
             app_id=settings.GITHUB_APP_ID,
             private_key_path=settings.GITHUB_APP_PRIVATE_KEY_PATH,
             api_base_url=settings.GITHUB_API_BASE_URL,
+            write_enabled=settings.GITHUB_WRITE_ENABLED,
         )
     )
 
@@ -629,6 +636,8 @@ async def run_resume_async(
     router: LLMRouter | None = None,
     checkpointer: Any = None,
     sandbox_client: SandboxClient | None = None,
+    github_write_client: GitHubClient | None = None,
+    publish_sleep_fn: Callable[[float], Awaitable[None]] | None = None,
     on_before_node: Callable[[str], Awaitable[None]] | None = None,
     stop_after_plan: bool = False,
     stop_after_coding: bool = False,
@@ -704,7 +713,15 @@ async def run_resume_async(
                 )
             task_uuid = task.id
 
-            if approval.applied_at is not None or task.status in _TERMINAL_STATUSES:
+            is_pr_retry = (
+                approval.approval_type == "final_review"
+                and approval.decision == "approved"
+                and task.status == TaskStatus.CREATING_PR
+                and task.current_stage == "pr_retry_available"
+            )
+            if (approval.applied_at is not None and not is_pr_retry) or (
+                task.status in _TERMINAL_STATUSES
+            ):
                 _LOGGER.info(
                     "resume_idempotent_skip",
                     task_id=str(task.id),
@@ -724,6 +741,11 @@ async def run_resume_async(
                 return "skipped_pending"
 
             approval_decision_value = approval.decision
+            current_stage = (
+                "await_final_review"
+                if approval.approval_type == "final_review"
+                else "await_plan_approval"
+            )
 
             repo_row = (
                 await session.execute(
@@ -841,6 +863,8 @@ async def run_resume_async(
             ensure_checkout=_ensure_checkout,
             current_stage=current_stage,
             sandbox_client=resolved_sandbox_client,
+            github_write_client=github_write_client,
+            publish_sleep_fn=publish_sleep_fn or asyncio.sleep,
         )
         result = await resume_plan_approval_pipeline(
             ctx,
@@ -1048,14 +1072,24 @@ async def sweep_approvals_async(
                     task = (
                         await session.execute(select(Task).where(Task.id == run.task_id))
                     ).scalar_one_or_none()
-                    if task is not None and task.status == TaskStatus.AWAITING_PLAN_APPROVAL:
-                        task.status = TaskStatus.CANCELLED
-                        task.failure_reason = "APPROVAL_EXPIRED"
-                        task.current_stage = "await_plan_approval"
-                    if run.status == TaskStatus.AWAITING_PLAN_APPROVAL:
-                        run.status = TaskStatus.CANCELLED
-                        if run.completed_at is None:
-                            run.completed_at = now
+                    if approval.approval_type == "final_review":
+                        if task is not None and task.status == TaskStatus.AWAITING_HUMAN_REVIEW:
+                            task.status = TaskStatus.CANCELLED
+                            task.failure_reason = "FINAL_REVIEW_EXPIRED"
+                            task.current_stage = "await_final_review"
+                        if run.status == TaskStatus.AWAITING_HUMAN_REVIEW:
+                            run.status = TaskStatus.CANCELLED
+                            if run.completed_at is None:
+                                run.completed_at = now
+                    else:
+                        if task is not None and task.status == TaskStatus.AWAITING_PLAN_APPROVAL:
+                            task.status = TaskStatus.CANCELLED
+                            task.failure_reason = "APPROVAL_EXPIRED"
+                            task.current_stage = "await_plan_approval"
+                        if run.status == TaskStatus.AWAITING_PLAN_APPROVAL:
+                            run.status = TaskStatus.CANCELLED
+                            if run.completed_at is None:
+                                run.completed_at = now
                 session.add(
                     AgentEvent(
                         run_id=approval.run_id,
@@ -1063,6 +1097,7 @@ async def sweep_approvals_async(
                         event_type="approval_expired",
                         payload={
                             "approval_id": str(approval.id),
+                            "approval_type": approval.approval_type,
                             "plan_artifact_id": (
                                 str(approval.plan_artifact_id)
                                 if approval.plan_artifact_id
@@ -1070,6 +1105,9 @@ async def sweep_approvals_async(
                             ),
                             "plan_version": approval.plan_version,
                             "plan_hash": approval.plan_hash,
+                            "diff_hash": approval.diff_hash,
+                            "verification_result_hash": approval.verification_result_hash,
+                            "base_sha": approval.base_sha,
                             "expires_at": (
                                 approval.expires_at.isoformat() if approval.expires_at else None
                             ),

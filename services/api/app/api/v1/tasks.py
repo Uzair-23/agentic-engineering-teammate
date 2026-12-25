@@ -22,10 +22,12 @@ from github_client import (
 from pydantic import ValidationError
 from shared_schemas import (
     CodeDiffArtifactMetadata,
+    CodeDiffFileStat,
     InvestigationReport,
     PlanArtifactMetadata,
     StaticCheckReport,
     VerificationResult,
+    compute_canonical_hash,
 )
 from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
@@ -44,6 +46,7 @@ from app.models import (
     Approval,
     Artifact,
     GitHubInstallation,
+    PullRequest,
     Repository,
     Task,
     TaskRun,
@@ -52,11 +55,16 @@ from app.models import (
 )
 from app.schemas import (
     EventRead,
+    FinalReviewDecisionRequest,
+    FinalReviewDecisionResponse,
     PaginatedResponse,
     PlanApprovalSummary,
     PlanDecisionRequest,
     PlanDecisionResponse,
     PlanVersionRead,
+    PullRequestRead,
+    PullRequestRetryResponse,
+    StoredFinalReviewDecision,
     StoredPlanDecision,
     TaskCodingSummary,
     TaskCreate,
@@ -1491,3 +1499,450 @@ async def decide_task_plan(
         )
 
     return _to_plan_decision_response(task.id, updated_approval)
+
+
+def _compute_diff_artifact_hash(diff_meta: CodeDiffArtifactMetadata) -> str:
+    file_stats = [
+        CodeDiffFileStat(
+            path=f.path,
+            insertions=f.insertions,
+            deletions=f.deletions,
+            status=f.status,
+        )
+        for f in diff_meta.files
+    ]
+    return compute_canonical_hash(
+        {
+            "base_sha": diff_meta.base_sha,
+            "branch_name": diff_meta.branch_name,
+            "files_changed": diff_meta.files_changed,
+            "insertions": diff_meta.insertions,
+            "deletions": diff_meta.deletions,
+            "files": [s.model_dump(mode="json") for s in file_stats],
+            "diff_text": diff_meta.diff_text,
+            "truncated": diff_meta.truncated,
+        }
+    )
+
+
+def _to_final_review_response(
+    task_id: UUID,
+    approval: Approval,
+) -> FinalReviewDecisionResponse:
+    assert approval.decision is not None
+    assert approval.diff_hash is not None
+    assert approval.verification_result_hash is not None
+    assert approval.base_sha is not None
+    return FinalReviewDecisionResponse(
+        approval_id=approval.id,
+        task_id=task_id,
+        run_id=approval.run_id,
+        diff_hash=approval.diff_hash,
+        verification_result_hash=approval.verification_result_hash,
+        base_sha=approval.base_sha,
+        status=approval.status,
+        decision=cast(StoredFinalReviewDecision, approval.decision),
+        comment=approval.comment,
+        decided_by=approval.decided_by,
+        decided_at=approval.decided_at,
+        expires_at=approval.expires_at,
+        applied_at=approval.applied_at,
+    )
+
+
+@router.post("/{task_id}/final-review/decision", response_model=FinalReviewDecisionResponse)
+async def decide_final_review(
+    task_id: UUID,
+    payload: FinalReviewDecisionRequest,
+    current_user: CurrentUser,
+    session: DbSession,
+    task_enqueuer: TaskEnqueuerDep,
+) -> FinalReviewDecisionResponse:
+    """Atomically record a human final-review decision and enqueue PR publishing."""
+    task = await _get_owned_task(session, task_id, current_user.id)
+
+    normalized_comment: str | None = None
+    if payload.comment is not None:
+        stripped = payload.comment.strip()
+        if len(stripped) > _PLAN_MAX_COMMENT_CHARS:
+            _typed_error(
+                status.HTTP_422_UNPROCESSABLE_CONTENT,
+                "invalid_comment",
+                f"Comment must be {_PLAN_MAX_COMMENT_CHARS} characters or fewer",
+            )
+        normalized_comment = stripped if stripped else None
+
+    ver_artifact = (
+        await session.execute(
+            select(Artifact)
+            .join(TaskRun, Artifact.run_id == TaskRun.id)
+            .where(
+                TaskRun.task_id == task_id,
+                Artifact.artifact_type == "verification_result",
+            )
+            .order_by(Artifact.created_at.desc(), Artifact.id.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if ver_artifact is None:
+        _typed_error(
+            status.HTTP_404_NOT_FOUND,
+            "verification_not_found",
+            "Verification result not found",
+        )
+
+    diff_artifact = (
+        await session.execute(
+            select(Artifact)
+            .where(
+                Artifact.run_id == ver_artifact.run_id,
+                Artifact.artifact_type == "code_diff",
+            )
+            .order_by(Artifact.created_at.desc(), Artifact.id.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if diff_artifact is None:
+        _typed_error(
+            status.HTTP_404_NOT_FOUND,
+            "diff_not_found",
+            "Code diff artifact not found",
+        )
+
+    try:
+        ver_result = VerificationResult.model_validate(ver_artifact.artifact_metadata)
+        diff_meta = CodeDiffArtifactMetadata.model_validate(diff_artifact.artifact_metadata)
+    except ValidationError:
+        _typed_error(
+            status.HTTP_500_INTERNAL_SERVER_ERROR,
+            "invalid_verification_artifact",
+            "Stored verification or diff artifact failed schema validation",
+        )
+
+    expected_ver_hash = compute_canonical_hash(ver_result)
+    expected_diff_hash = _compute_diff_artifact_hash(diff_meta)
+    if (
+        payload.diff_hash != expected_diff_hash
+        or payload.verification_result_hash != expected_ver_hash
+        or payload.base_sha != diff_meta.base_sha
+    ):
+        _typed_error(
+            status.HTTP_409_CONFLICT,
+            "final_review_changed",
+            "Submitted hashes or base_sha do not match current verification artifacts",
+        )
+
+    if ver_result.outcome == "needs_human_review":
+        if payload.decision == "approve":
+            _typed_error(
+                status.HTTP_409_CONFLICT,
+                "final_review_not_approvable",
+                "Tasks in needs_human_review cannot be approved for PR creation",
+            )
+        if task.status == TaskStatus.CANCELLED and task.failure_reason == "FINAL_REVIEW_REJECTED":
+            return FinalReviewDecisionResponse(
+                approval_id=None,
+                task_id=task.id,
+                run_id=ver_artifact.run_id,
+                diff_hash=expected_diff_hash,
+                verification_result_hash=expected_ver_hash,
+                base_sha=diff_meta.base_sha,
+                status="rejected",
+                decision="rejected",
+                comment=normalized_comment,
+                decided_by=current_user.id,
+                decided_at=datetime.now(UTC),
+            )
+        if task.status != TaskStatus.AWAITING_HUMAN_REVIEW:
+            _typed_error(
+                status.HTTP_409_CONFLICT,
+                "invalid_task_state",
+                f"Cannot dismiss task in status {task.status.value}",
+            )
+
+        now = datetime.now(UTC)
+        task.status = TaskStatus.CANCELLED
+        task.failure_reason = "FINAL_REVIEW_REJECTED"
+        task.current_stage = "needs_human_review"
+        run = (
+            await session.execute(select(TaskRun).where(TaskRun.id == ver_artifact.run_id))
+        ).scalar_one_or_none()
+        if run is not None:
+            run.status = TaskStatus.CANCELLED
+            if run.completed_at is None:
+                run.completed_at = now
+        session.add(
+            AgentEvent(
+                run_id=ver_artifact.run_id,
+                agent="api",
+                event_type="final_review_rejected",
+                payload={
+                    "task_id": str(task.id),
+                    "outcome": "needs_human_review",
+                    "action": payload.decision,
+                    "decided_by": str(current_user.id),
+                    "comment": normalized_comment,
+                },
+            )
+        )
+        await session.commit()
+        return FinalReviewDecisionResponse(
+            approval_id=None,
+            task_id=task.id,
+            run_id=ver_artifact.run_id,
+            diff_hash=expected_diff_hash,
+            verification_result_hash=expected_ver_hash,
+            base_sha=diff_meta.base_sha,
+            status="rejected",
+            decision="rejected",
+            comment=normalized_comment,
+            decided_by=current_user.id,
+            decided_at=now,
+            applied_at=now,
+        )
+
+    approval = (
+        await session.execute(
+            select(Approval)
+            .where(
+                Approval.run_id == ver_artifact.run_id,
+                Approval.approval_type == "final_review",
+            )
+            .order_by(Approval.created_at.desc(), Approval.id.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if approval is None:
+        _typed_error(
+            status.HTTP_409_CONFLICT,
+            "approval_not_found",
+            "No final_review approval gate exists for this task",
+        )
+
+    db_decision: StoredFinalReviewDecision = (
+        "approved" if payload.decision == "approve" else "rejected"
+    )
+    update_stmt = (
+        update(Approval)
+        .where(
+            Approval.id == approval.id,
+            Approval.decision.is_(None),
+            Approval.status == "pending",
+            Approval.expires_at.is_not(None),
+            Approval.expires_at > func.now(),
+            Approval.diff_hash == payload.diff_hash,
+            Approval.verification_result_hash == payload.verification_result_hash,
+            Approval.base_sha == payload.base_sha,
+        )
+        .values(
+            decision=db_decision,
+            status=db_decision,
+            comment=normalized_comment,
+            decided_by=current_user.id,
+            decided_at=func.now(),
+            updated_at=func.now(),
+        )
+        .returning(Approval)
+    )
+    updated_approval = (
+        await session.execute(
+            update_stmt,
+            execution_options={"populate_existing": True},
+        )
+    ).scalar_one_or_none()
+
+    if updated_approval is None:
+        fresh = (
+            await session.execute(
+                select(Approval)
+                .where(Approval.id == approval.id)
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one_or_none()
+        if fresh is None:
+            _typed_error(
+                status.HTTP_409_CONFLICT,
+                "approval_not_found",
+                "Final review approval record no longer exists",
+            )
+        if (
+            fresh.diff_hash != payload.diff_hash
+            or fresh.verification_result_hash != payload.verification_result_hash
+            or fresh.base_sha != payload.base_sha
+        ):
+            _typed_error(
+                status.HTTP_409_CONFLICT,
+                "final_review_changed",
+                "Verification artifacts changed before the decision could be recorded",
+            )
+        if fresh.decision is not None:
+            is_identical_replay = (
+                fresh.decision == db_decision and (fresh.comment or None) == normalized_comment
+            )
+            if is_identical_replay:
+                if fresh.applied_at is None:
+                    try:
+                        await task_enqueuer.enqueue_resume(fresh.run_id, fresh.id)
+                    except Exception as exc:
+                        _LOGGER.warning(
+                            "final_review_resume_replay_enqueue_failed",
+                            task_id=str(task.id),
+                            run_id=str(fresh.run_id),
+                            approval_id=str(fresh.id),
+                            error_type=type(exc).__name__,
+                        )
+                return _to_final_review_response(task.id, fresh)
+
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "code": "already_decided",
+                    "message": f"Final review approval was already decided as {fresh.decision!r}",
+                    "existing_decision": fresh.decision,
+                },
+            )
+        if fresh.status == "expired" or (
+            fresh.expires_at is not None and fresh.expires_at <= datetime.now(UTC)
+        ):
+            _typed_error(
+                status.HTTP_409_CONFLICT,
+                "approval_expired",
+                "Final review approval window has expired",
+            )
+        _typed_error(
+            status.HTTP_409_CONFLICT,
+            "final_review_changed",
+            "Final review approval is no longer pending",
+        )
+
+    session.add(
+        AgentEvent(
+            run_id=updated_approval.run_id,
+            agent="api",
+            event_type="final_review_decision_recorded",
+            payload={
+                "approval_id": str(updated_approval.id),
+                "decision": updated_approval.decision,
+                "diff_hash": updated_approval.diff_hash,
+                "verification_result_hash": updated_approval.verification_result_hash,
+                "base_sha": updated_approval.base_sha,
+                "decided_by": str(current_user.id),
+            },
+        )
+    )
+    await session.commit()
+
+    try:
+        await task_enqueuer.enqueue_resume(updated_approval.run_id, updated_approval.id)
+    except Exception as exc:
+        _LOGGER.error(
+            "final_review_resume_enqueue_failed",
+            task_id=str(task.id),
+            run_id=str(updated_approval.run_id),
+            approval_id=str(updated_approval.id),
+            error_type=type(exc).__name__,
+        )
+
+    return _to_final_review_response(task.id, updated_approval)
+
+
+@router.get("/{task_id}/pull-request", response_model=PullRequestRead)
+async def get_task_pull_request(
+    task_id: UUID,
+    current_user: CurrentUser,
+    session: DbSession,
+) -> PullRequestRead:
+    """Return the PullRequest publish state and GitHub identifiers for a task."""
+    await _get_owned_task(session, task_id, current_user.id)
+    pr_row = (
+        await session.execute(select(PullRequest).where(PullRequest.task_id == task_id))
+    ).scalar_one_or_none()
+    if pr_row is None:
+        _typed_error(
+            status.HTTP_404_NOT_FOUND,
+            "pull_request_not_found",
+            "No pull request record found for this task",
+        )
+    return PullRequestRead.model_validate(pr_row)
+
+
+@router.post("/{task_id}/pull-request/retry", response_model=PullRequestRetryResponse)
+async def retry_task_pull_request(
+    task_id: UUID,
+    current_user: CurrentUser,
+    session: DbSession,
+    task_enqueuer: TaskEnqueuerDep,
+) -> PullRequestRetryResponse:
+    """Re-enqueue a parked PR publish attempt from its durable publish_state."""
+    task = await _get_owned_task(session, task_id, current_user.id)
+    if task.status != TaskStatus.CREATING_PR or task.current_stage != "pr_retry_available":
+        _typed_error(
+            status.HTTP_409_CONFLICT,
+            "pr_retry_not_available",
+            "Pull request retry is only available when task is in CREATING_PR (pr_retry_available)",
+        )
+
+    pr_row = (
+        await session.execute(select(PullRequest).where(PullRequest.task_id == task_id))
+    ).scalar_one_or_none()
+    if pr_row is None:
+        _typed_error(
+            status.HTTP_404_NOT_FOUND,
+            "pull_request_not_found",
+            "No pull request record found for this task",
+        )
+
+    approval = (
+        await session.execute(
+            select(Approval)
+            .where(
+                Approval.run_id == pr_row.run_id,
+                Approval.approval_type == "final_review",
+                Approval.decision == "approved",
+            )
+            .order_by(Approval.created_at.desc(), Approval.id.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if approval is None:
+        _typed_error(
+            status.HTTP_409_CONFLICT,
+            "approval_not_found",
+            "No approved final_review record exists for this task",
+        )
+
+    session.add(
+        AgentEvent(
+            run_id=pr_row.run_id,
+            agent="api",
+            event_type="pr_retry_requested",
+            payload={
+                "task_id": str(task.id),
+                "pull_request_id": str(pr_row.id),
+                "publish_state": pr_row.publish_state,
+                "requested_by": str(current_user.id),
+            },
+        )
+    )
+    await session.commit()
+
+    enqueued = True
+    try:
+        await task_enqueuer.enqueue_resume(pr_row.run_id, approval.id)
+    except Exception as exc:
+        enqueued = False
+        _LOGGER.error(
+            "pr_retry_enqueue_failed",
+            task_id=str(task.id),
+            run_id=str(pr_row.run_id),
+            approval_id=str(approval.id),
+            error_type=type(exc).__name__,
+        )
+
+    return PullRequestRetryResponse(
+        task_id=task.id,
+        run_id=pr_row.run_id,
+        status=task.status,
+        current_stage=task.current_stage,
+        enqueued=enqueued,
+    )

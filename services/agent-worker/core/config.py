@@ -116,12 +116,17 @@ class WorkerSettings(BaseSettings):
     CELERY_BROKER_URL: Annotated[RedisDsn | None, BeforeValidator(_empty_to_none)] = None
 
     GITHUB_INTEGRATION_ENABLED: bool = False
+    GITHUB_WRITE_ENABLED: bool = False
     GITHUB_APP_ID: Annotated[int | None, BeforeValidator(_empty_to_none)] = Field(
         default=None,
         ge=1,
     )
     GITHUB_APP_PRIVATE_KEY_PATH: Annotated[Path | None, BeforeValidator(_empty_to_none)] = None
     GITHUB_API_BASE_URL: AnyHttpUrl = AnyHttpUrl("https://api.github.com")
+    PR_BRANCH_PREFIX: NonEmptyStr = "agent/"
+    FINAL_REVIEW_TIMEOUT_MINUTES: int = Field(default=1440, ge=1)
+    PR_BODY_MAX_CHARS: int = Field(default=20000, ge=500, le=65536)
+    PR_AUTO_RETRY_ATTEMPTS: int = Field(default=3, ge=0, le=10)
     CHECKOUT_WORKSPACE_ROOT: Path = Path("/workspace")
     REPO_MAX_SIZE_MB: int = Field(default=50, ge=1)
     REPO_MAX_FILE_COUNT: int = Field(default=1000, ge=1)

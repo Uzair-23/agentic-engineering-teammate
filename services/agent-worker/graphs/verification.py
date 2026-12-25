@@ -742,6 +742,7 @@ def build_verification_nodes(
                 base_sha=base_sha,
                 diff_hash=diff_meta.content_hash,
             )
+            ver_hash = compute_canonical_hash(ver_result)
             ver_art_id = await _save_artifact(
                 ctx.session_factory,
                 run_id=ctx.run_id,
@@ -780,6 +781,7 @@ def build_verification_nodes(
 
             return {
                 "verification_result_artifact_id": str(ver_art_id),
+                "verification_result_hash": ver_hash,
                 "verification_outcome": outcome,
                 "verification_reasons": reasons,
                 "sandbox_active": False,

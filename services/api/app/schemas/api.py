@@ -341,3 +341,74 @@ class TaskVerificationRead(BaseModel):
     run_id: UUID
     created_at: datetime
     verification: VerificationResult
+
+
+ApiFinalReviewDecision = Literal["approve", "reject", "dismiss"]
+StoredFinalReviewDecision = Literal["approved", "rejected"]
+
+
+class FinalReviewDecisionRequest(BaseModel):
+    """Human decision payload submitted for final review / PR authorization."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    decision: ApiFinalReviewDecision
+    diff_hash: str = Field(min_length=1)
+    verification_result_hash: str = Field(min_length=1)
+    base_sha: str = Field(min_length=1)
+    comment: str | None = None
+
+
+class FinalReviewDecisionResponse(BaseModel):
+    """Stored final review decision returned after atomic recording or replay."""
+
+    approval_id: UUID | None = None
+    task_id: UUID
+    run_id: UUID
+    diff_hash: str
+    verification_result_hash: str
+    base_sha: str
+    status: str
+    decision: StoredFinalReviewDecision
+    comment: str | None = None
+    decided_by: UUID | None = None
+    decided_at: datetime | None = None
+    expires_at: datetime | None = None
+    applied_at: datetime | None = None
+
+
+class PullRequestRead(BaseModel):
+    """Serialized PullRequest publish state and GitHub identifiers."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    task_id: UUID
+    run_id: UUID
+    repository_id: UUID
+    branch_name: str
+    base_sha: str
+    base_branch: str
+    commit_sha: str | None = None
+    tree_sha: str | None = None
+    pr_number: int | None = None
+    pr_node_id: str | None = None
+    pr_url: str | None = None
+    pr_state: str | None = None
+    publish_state: str
+    failure_reason: str | None = None
+    last_error: str | None = None
+    attempts: int
+    head_modified_externally: bool
+    created_at: datetime
+    updated_at: datetime
+
+
+class PullRequestRetryResponse(BaseModel):
+    """Response returned when re-enqueuing a parked PR publish attempt."""
+
+    task_id: UUID
+    run_id: UUID
+    status: TaskStatus
+    current_stage: str | None = None
+    enqueued: bool = True

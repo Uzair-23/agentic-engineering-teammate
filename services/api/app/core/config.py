@@ -94,6 +94,11 @@ class Settings(BaseSettings):
     DEV_USER_EMAIL: EmailStr
 
     GITHUB_INTEGRATION_ENABLED: bool = False
+    GITHUB_WRITE_ENABLED: bool = False
+    PR_BRANCH_PREFIX: str = "agent/"
+    FINAL_REVIEW_TIMEOUT_MINUTES: int = Field(default=1440, ge=1)
+    PR_BODY_MAX_CHARS: int = Field(default=20000, ge=500, le=65536)
+    PR_AUTO_RETRY_ATTEMPTS: int = Field(default=3, ge=0, le=10)
     GITHUB_APP_ID: Annotated[int | None, BeforeValidator(_empty_str_to_none)] = Field(
         default=None,
         ge=1,

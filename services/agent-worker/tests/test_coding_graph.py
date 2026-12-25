@@ -185,8 +185,12 @@ class _CodingTestDB:
                     for val in param_vals:
                         if isinstance(val, uuid.UUID) and val in db.approvals:
                             return _Result(db.approvals[val])
-                    # Plan guard queries by run_id / plan_artifact_id / decision
+                    # Plan / final_review guard queries by run_id / approval_type / decision
                     matches = list(db.approvals.values())
+                    if "final_review" in param_vals:
+                        matches = [a for a in matches if a.approval_type == "final_review"]
+                    elif "plan_approval" in param_vals:
+                        matches = [a for a in matches if a.approval_type == "plan_approval"]
                     if "approved" in param_vals:
                         matches = [a for a in matches if a.decision == "approved"]
                     elif "pending" in param_vals:

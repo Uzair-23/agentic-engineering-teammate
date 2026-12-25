@@ -32,6 +32,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from graphs.coding import build_coding_nodes
+from graphs.publish import build_final_review_node, run_publish_sequence
 from graphs.testing import build_testing_nodes
 from graphs.verification import build_verification_nodes
 from llm.base import LLMRequest
@@ -261,6 +262,7 @@ def build_investigation_graph(
     include_coding: bool = True,
     include_testing: bool = True,
     include_verification: bool = True,
+    include_publish: bool = True,
 ) -> CompiledStateGraph[InvestigationState, Any, Any, Any]:
     """Compile the Phase 3/4/5 LangGraph investigation, planning, and coding workflow."""
     cache = tool_cache if tool_cache is not None else RepositoryToolCache()
@@ -1523,6 +1525,33 @@ def build_investigation_graph(
             return "run_relevant_tests"
         return "finalize_verification"
 
+    def _route_after_final_review(
+        state: InvestigationState,
+    ) -> Literal["publish_pr", "__end__"]:
+        if state.get("final_review_decision") == "approved" and include_publish:
+            return "publish_pr"
+        return "__end__"
+
+    async def publish_pr_node(state: InvestigationState) -> dict[str, Any]:
+        from worker.runner import _build_github_client
+
+        gh = ctx.github_write_client
+        owns_gh = False
+        if gh is None:
+            gh = _build_github_client(ctx.settings)
+            owns_gh = True
+        try:
+            return await run_publish_sequence(
+                ctx,
+                state,
+                github_client=gh,
+                sleep_fn=ctx.publish_sleep_fn,
+                on_before_node=on_before_node,
+            )
+        finally:
+            if owns_gh:
+                await gh.aclose()
+
     graph: StateGraph[InvestigationState, Any, Any, Any] = StateGraph(InvestigationState)
     graph.add_node("understand_issue", understand_issue_node)
     graph.add_node("repository_recon", repository_recon_node)
@@ -1572,6 +1601,20 @@ def build_investigation_graph(
                         graph.add_node(
                             ver_node_name,
                             cast(Any, _wrap_coding_node(ver_node_name, ver_node_fn)),
+                        )
+                    if include_publish:
+                        graph.add_node(
+                            "await_final_review",
+                            cast(
+                                Any,
+                                _wrap_coding_node(
+                                    "await_final_review", build_final_review_node(ctx)
+                                ),
+                            ),
+                        )
+                        graph.add_node(
+                            "publish_pr",
+                            cast(Any, _wrap_coding_node("publish_pr", publish_pr_node)),
                         )
 
     graph.add_edge(START, "understand_issue")
@@ -1668,7 +1711,16 @@ def build_investigation_graph(
                     )
                     graph.add_edge("review", "verify_review")
                     graph.add_edge("verify_review", "finalize_verification")
-                    graph.add_edge("finalize_verification", END)
+                    if include_publish:
+                        graph.add_edge("finalize_verification", "await_final_review")
+                        graph.add_conditional_edges(
+                            "await_final_review",
+                            _route_after_final_review,
+                            {"publish_pr": "publish_pr", "__end__": END},
+                        )
+                        graph.add_edge("publish_pr", END)
+                    else:
+                        graph.add_edge("finalize_verification", END)
                 else:
                     graph.add_edge("aggregate_tests", END)
             else:
@@ -1833,9 +1885,63 @@ async def resume_plan_approval_pipeline(
             include_verification=(
                 not stop_after_plan and not stop_after_coding and not stop_after_tests
             ),
+            include_publish=(
+                not stop_after_plan and not stop_after_coding and not stop_after_tests
+            ),
         )
         config: Any = {"configurable": {"thread_id": str(ctx.run_id)}}
         existing_state = await compiled.aget_state(config)
+
+        # Manual retry from parked CREATING_PR (pr_retry_available) when graph reached END.
+        if existing_state.values and not existing_state.next:
+            async with ctx.session_factory() as session:
+                appr_row = (
+                    await session.execute(select(Approval).where(Approval.id == approval_id))
+                ).scalar_one_or_none()
+                task_row = (
+                    await session.execute(select(Task).where(Task.id == ctx.task_id))
+                ).scalar_one_or_none()
+            if (
+                appr_row is not None
+                and appr_row.approval_type == "final_review"
+                and appr_row.decision == "approved"
+                and task_row is not None
+                and task_row.status == TaskStatus.CREATING_PR
+            ):
+                from worker.runner import _build_github_client
+
+                gh = ctx.github_write_client
+                owns_gh = False
+                if gh is None:
+                    gh = _build_github_client(ctx.settings)
+                    owns_gh = True
+                try:
+                    pub_state = await run_publish_sequence(
+                        ctx,
+                        cast(InvestigationState, dict(existing_state.values)),
+                        github_client=gh,
+                        sleep_fn=ctx.publish_sleep_fn,
+                        on_before_node=on_before_node,
+                    )
+                finally:
+                    if owns_gh:
+                        await gh.aclose()
+                if pub_state.get("current_stage") == "pr_created":
+                    return PipelineResult(
+                        current_stage="pr_created",
+                        task_status=TaskStatus.COMPLETED,
+                        details={
+                            "approval_id": str(approval_id),
+                            "pull_request_url": pub_state.get("pull_request_url"),
+                        },
+                    )
+                return PipelineResult(
+                    current_stage="pr_retry_available",
+                    task_status=TaskStatus.CREATING_PR,
+                    failure_reason=cast(str | None, pub_state.get("failure_reason")),
+                    details={"approval_id": str(approval_id)},
+                )
+
         if not existing_state.values or not existing_state.next:
             raise WorkerStageError(
                 "No paused checkpoint found for plan approval resume",
@@ -1850,6 +1956,22 @@ async def resume_plan_approval_pipeline(
         final_state = await compiled.ainvoke(invoke_input, config=config)
         post_state = await compiled.aget_state(config)
         if "__interrupt__" in final_state or bool(post_state.next):
+            if final_state.get("verification_outcome") == "ready_for_review":
+                return PipelineResult(
+                    current_stage="ready_for_review",
+                    task_status=TaskStatus.AWAITING_HUMAN_REVIEW,
+                    details={
+                        "approval_id": str(approval_id),
+                        "plan_artifact_id": final_state.get("plan_artifact_id"),
+                        "code_edits_artifact_id": final_state.get("code_edits_artifact_id"),
+                        "code_diff_artifact_id": final_state.get("code_diff_artifact_id"),
+                        "test_run_artifact_ids": final_state.get("test_run_artifact_ids"),
+                        "test_outcome": final_state.get("test_outcome"),
+                        "verification_outcome": final_state.get("verification_outcome"),
+                        "verification_reasons": final_state.get("verification_reasons"),
+                        "verification_result_hash": final_state.get("verification_result_hash"),
+                    },
+                )
             return PipelineResult(
                 current_stage="await_plan_approval",
                 task_status=TaskStatus.AWAITING_PLAN_APPROVAL,
@@ -1866,6 +1988,32 @@ async def resume_plan_approval_pipeline(
                 "Implementation plan failed deterministic validation",
                 failure_reason="PLAN_INVALID",
                 stage="validate_plan",
+            )
+
+        if final_state.get("current_stage") == "pr_created":
+            return PipelineResult(
+                current_stage="pr_created",
+                task_status=TaskStatus.COMPLETED,
+                details={
+                    "approval_id": str(approval_id),
+                    "pull_request_url": final_state.get("pull_request_url"),
+                },
+            )
+
+        if final_state.get("current_stage") == "pr_retry_available":
+            return PipelineResult(
+                current_stage="pr_retry_available",
+                task_status=TaskStatus.CREATING_PR,
+                failure_reason=cast(str | None, final_state.get("failure_reason")),
+                details={"approval_id": str(approval_id)},
+            )
+
+        if final_state.get("final_review_decision") == "rejected":
+            return PipelineResult(
+                current_stage="await_final_review",
+                task_status=TaskStatus.CANCELLED,
+                failure_reason="FINAL_REVIEW_REJECTED",
+                details={"approval_id": str(approval_id)},
             )
 
         if final_state.get("current_stage") in {

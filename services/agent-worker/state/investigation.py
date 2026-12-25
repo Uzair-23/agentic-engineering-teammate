@@ -63,8 +63,14 @@ class InvestigationState(TypedDict, total=False):
     repair_decision_action: str | None
     review_report_artifact_id: str | None
     verification_result_artifact_id: str | None
+    verification_result_hash: str | None
     verification_outcome: str | None
     verification_reasons: list[str]
+    final_review_approval_id: str | None
+    final_review_decision: str | None
+    pull_request_id: str | None
+    pull_request_url: str | None
+    publish_warnings: list[str]
 
     candidate_paths: list[str]
     needs_clarification_early: bool
