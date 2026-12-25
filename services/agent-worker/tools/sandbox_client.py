@@ -196,6 +196,25 @@ class RunTestsClientResult(BaseModel):
     diff_hash_after: str | None = None
 
 
+class ExportedFile(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    path: str
+    sha256: str
+    size: int = Field(ge=0)
+    content_base64: str
+
+
+class ExportChangedFilesResult(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    base_sha: str
+    branch_name: str
+    diff_hash: str
+    total_bytes: int = Field(ge=0)
+    files: list[ExportedFile] = Field(default_factory=list)
+
+
 class SandboxClient:
     """Async HTTP client talking exclusively to sandbox-manager with ToolExecution audit logging."""
 
@@ -313,14 +332,17 @@ class SandboxClient:
             return SandboxNotFoundError(message, error_code=error_code, status_code=status)
         if status == 408 or error_code == "SANDBOX_TIMEOUT":
             return SandboxTimeoutError(message, error_code=error_code, status_code=status)
-        if status == 413 or error_code == "SANDBOX_WORKSPACE_LIMIT_EXCEEDED":
+        if status == 413 or error_code in {
+            "SANDBOX_WORKSPACE_LIMIT_EXCEEDED",
+            "EXPORT_LIMIT_EXCEEDED",
+        }:
             return SandboxWorkspaceLimitError(message, error_code=error_code, status_code=status)
         if error_code == "EDIT_FAILED":
             failures = details if isinstance(details, list) else []
             return SandboxEditFailedError(message, failures=failures, status_code=status)
         if error_code == "COMMAND_NOT_ALLOWED":
             return SandboxCommandPolicyError(message, error_code=error_code, status_code=status)
-        if error_code in {"SECURITY_ERROR"}:
+        if error_code in {"SECURITY_ERROR", "SCOPE_VIOLATION"}:
             return SandboxScopeViolationError(message, error_code=error_code, status_code=status)
         if error_code == "SANDBOX_STATE_MISMATCH":
             return SandboxStateMismatchError(message, error_code=error_code, status_code=status)
@@ -759,5 +781,45 @@ class SandboxClient:
             exit_code=out.exit_code,
             resource_usage=usage_dict,
             output_truncated=out.output_truncated,
+        )
+        return out
+
+    async def export_changed_files(
+        self,
+        run_id: str,
+        *,
+        allowed_paths: list[str],
+    ) -> ExportChangedFilesResult:
+        """Export changed files via POST /v1/sandboxes/{run_id}/export-changed-files."""
+        started = time.perf_counter()
+        try:
+            data = await self._request(
+                "POST",
+                f"/v1/sandboxes/{run_id}/export-changed-files",
+                json_body={"allowed_paths": allowed_paths},
+            )
+            out = ExportChangedFilesResult.model_validate(data)
+        except SandboxClientError as exc:
+            await self._record_tool(
+                run_id,
+                tool_name="export_changed_files",
+                operation="export_changed_files",
+                target_paths=allowed_paths,
+                status="failed",
+                duration_ms=int((time.perf_counter() - started) * 1000),
+                stderr=str(exc),
+                error_code=exc.error_code,
+            )
+            raise
+
+        await self._record_tool(
+            run_id,
+            tool_name="export_changed_files",
+            operation="export_changed_files",
+            target_paths=[f.path for f in out.files],
+            status="succeeded",
+            duration_ms=int((time.perf_counter() - started) * 1000),
+            stdout=f"files={len(out.files)} total_bytes={out.total_bytes}",
+            exit_code=0,
         )
         return out

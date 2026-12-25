@@ -205,3 +205,30 @@ class RunTestsResponse(BaseModel):
     xml_parsed: bool = False
     diff_hash_before: str | None = None
     diff_hash_after: str | None = None
+
+
+class ExportChangedFilesRequest(BaseModel):
+    """Structured request for POST /v1/sandboxes/{run_id}/export-changed-files."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    allowed_paths: list[str] = Field(min_length=1)
+
+
+class ExportedFileEntry(BaseModel):
+    """Single exported changed file validated against scope, type, and size caps."""
+
+    path: str
+    sha256: str
+    size: int = Field(ge=0)
+    content_base64: str
+
+
+class ExportChangedFilesResponse(BaseModel):
+    """Exported changed files and canonical diff hash for a sandbox run."""
+
+    base_sha: str
+    branch_name: str
+    diff_hash: str
+    total_bytes: int = Field(ge=0)
+    files: list[ExportedFileEntry] = Field(default_factory=list)

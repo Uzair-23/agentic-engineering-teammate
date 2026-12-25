@@ -9,6 +9,15 @@ from repo_tools.editing import (
     TextReplacement,
     apply_edits,
 )
+from repo_tools.exporting import (
+    ExportBinaryFileError,
+    ExportedFileItem,
+    ExportFilesInput,
+    ExportFilesOutput,
+    ExportLimitError,
+    ExportScopeError,
+    export_workspace_files,
+)
 from repo_tools.repo import (
     find_symbols,
     find_tests_for_file,
@@ -54,6 +63,12 @@ __all__ = [
     "ApplyEditsOutput",
     "CodeSearchMatch",
     "EditFailure",
+    "ExportBinaryFileError",
+    "ExportFilesInput",
+    "ExportFilesOutput",
+    "ExportLimitError",
+    "ExportScopeError",
+    "ExportedFileItem",
     "FileEdit",
     "FindSymbolsInput",
     "FindSymbolsOutput",
@@ -80,6 +95,7 @@ __all__ = [
     "ToolSecurityError",
     "ToolTimeoutError",
     "apply_edits",
+    "export_workspace_files",
     "find_symbols",
     "find_tests_for_file",
     "get_repository_metadata",

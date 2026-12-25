@@ -31,6 +31,8 @@ from runner.schemas import (
     ErrorResponse,
     ExecRequest,
     ExecResponse,
+    ExportChangedFilesRequest,
+    ExportChangedFilesResponse,
     ListFilesRequest,
     ReadFileRequest,
     RunTestsRequest,
@@ -469,6 +471,34 @@ def create_app(
             oom_killed=out.oom_killed,
             timed_out=out.timed_out,
             xml_parsed=out.xml_parsed,
+        )
+        return out
+
+    @v1.post(
+        "/sandboxes/{run_id}/export-changed-files",
+        response_model=ExportChangedFilesResponse,
+        responses={
+            401: {"model": ErrorResponse},
+            404: {"model": ErrorResponse},
+            413: {"model": ErrorResponse},
+            422: {"model": ErrorResponse},
+        },
+    )
+    async def export_changed_files_endpoint(
+        run_id: str,
+        body: ExportChangedFilesRequest,
+        mgr: ManagerDep,
+    ) -> ExportChangedFilesResponse:
+        started = time.monotonic()
+        out = await mgr.export_changed_files(run_id, body)
+        _LOGGER.info(
+            "sandbox_api_call",
+            run_id=run_id,
+            operation="export_changed_files",
+            files_count=len(out.files),
+            total_bytes=out.total_bytes,
+            diff_hash=out.diff_hash,
+            duration_ms=round((time.monotonic() - started) * 1000.0, 2),
         )
         return out
 

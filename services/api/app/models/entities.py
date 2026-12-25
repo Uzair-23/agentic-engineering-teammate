@@ -196,6 +196,10 @@ class Repository(TimestampMixin, Base):
         back_populates="repository",
         cascade="all, delete-orphan",
     )
+    pull_requests: Mapped[list[PullRequest]] = relationship(
+        back_populates="repository",
+        cascade="all, delete-orphan",
+    )
 
 
 class Task(TimestampMixin, Base):
@@ -246,6 +250,11 @@ class Task(TimestampMixin, Base):
     runs: Mapped[list[TaskRun]] = relationship(
         back_populates="task",
         cascade="all, delete-orphan",
+    )
+    pull_request: Mapped[PullRequest | None] = relationship(
+        back_populates="task",
+        cascade="all, delete-orphan",
+        uselist=False,
     )
 
     @validates("status")
@@ -298,6 +307,10 @@ class TaskRun(TimestampMixin, Base):
         cascade="all, delete-orphan",
     )
     tool_executions: Mapped[list[ToolExecution]] = relationship(
+        back_populates="run",
+        cascade="all, delete-orphan",
+    )
+    pull_requests: Mapped[list[PullRequest]] = relationship(
         back_populates="run",
         cascade="all, delete-orphan",
     )
@@ -379,6 +392,21 @@ class Approval(TimestampMixin, Base):
     )
     plan_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
     plan_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    diff_artifact_id: Mapped[uuid.UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("artifacts.id", ondelete="SET NULL"),
+        index=True,
+        nullable=True,
+    )
+    verification_artifact_id: Mapped[uuid.UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("artifacts.id", ondelete="SET NULL"),
+        index=True,
+        nullable=True,
+    )
+    diff_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    verification_result_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    base_sha: Mapped[str | None] = mapped_column(String(40), nullable=True)
     decision: Mapped[str | None] = mapped_column(String(32), nullable=True)
     comment: Mapped[str | None] = mapped_column(Text, nullable=True)
     decided_by: Mapped[uuid.UUID | None] = mapped_column(
@@ -403,7 +431,11 @@ class Approval(TimestampMixin, Base):
 
     run: Mapped[TaskRun] = relationship(back_populates="approvals")
     decider: Mapped[User | None] = relationship()
-    plan_artifact: Mapped[Artifact | None] = relationship()
+    plan_artifact: Mapped[Artifact | None] = relationship(foreign_keys=[plan_artifact_id])
+    diff_artifact: Mapped[Artifact | None] = relationship(foreign_keys=[diff_artifact_id])
+    verification_artifact: Mapped[Artifact | None] = relationship(
+        foreign_keys=[verification_artifact_id]
+    )
 
 
 class Artifact(CreatedAtMixin, Base):
@@ -511,3 +543,83 @@ class WebhookDelivery(Base):
         value: WebhookDeliveryStatus | str,
     ) -> WebhookDeliveryStatus:
         return WebhookDeliveryStatus(value)
+
+
+class PullRequest(TimestampMixin, Base):
+    """Durable, idempotent GitHub draft pull request publish state (never stores tokens)."""
+
+    __tablename__ = "pull_requests"
+    __table_args__ = (
+        CheckConstraint(
+            "pr_state IS NULL OR pr_state IN ('draft', 'open', 'closed', 'merged')",
+            name="pr_state_valid",
+        ),
+        CheckConstraint(
+            "publish_state IN ('PENDING', 'COMMIT_CREATED', 'BRANCH_CREATED', "
+            "'PR_CREATED', 'FAILED')",
+            name="publish_state_valid",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+    )
+    task_id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("tasks.id", ondelete="CASCADE"),
+        unique=True,
+        nullable=False,
+    )
+    run_id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("task_runs.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    repository_id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("repositories.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    branch_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    base_sha: Mapped[str] = mapped_column(String(40), nullable=False)
+    base_branch: Mapped[str] = mapped_column(String(255), nullable=False)
+    commit_sha: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    tree_sha: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    pr_number: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    pr_node_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    pr_url: Mapped[str | None] = mapped_column(String(1024), nullable=True)
+    pr_state: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    publish_state: Mapped[str] = mapped_column(
+        String(32),
+        default="PENDING",
+        server_default=text("'PENDING'"),
+        nullable=False,
+    )
+    failure_reason: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    last_error: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    attempts: Mapped[int] = mapped_column(
+        Integer,
+        default=0,
+        server_default=text("0"),
+        nullable=False,
+    )
+    head_modified_externally: Mapped[bool] = mapped_column(
+        Boolean,
+        default=False,
+        server_default=text("false"),
+        nullable=False,
+    )
+
+    task: Mapped[Task] = relationship(back_populates="pull_request")
+    run: Mapped[TaskRun] = relationship(back_populates="pull_requests")
+    repository: Mapped[Repository] = relationship(back_populates="pull_requests")
+
+    @validates("last_error")
+    def _truncate_last_error(self, _key: str, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return value[:500]

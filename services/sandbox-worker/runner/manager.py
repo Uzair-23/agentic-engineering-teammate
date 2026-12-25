@@ -17,6 +17,7 @@ from repo_tools.schemas import (
     SearchCodeOutput,
 )
 from repo_tools.security import is_ignored_dir, is_sensitive_path
+from shared_schemas.coding import CodeDiffFileStat, compute_canonical_hash
 from shared_schemas.command_policy import CommandPolicyError, ensure_allowed_command
 from shared_schemas.testing import TestCounts, TestFailure
 
@@ -52,6 +53,9 @@ from runner.schemas import (
     DiffFileStat,
     DiffResponse,
     ExecResponse,
+    ExportChangedFilesRequest,
+    ExportChangedFilesResponse,
+    ExportedFileEntry,
     ResourceUsageSnapshot,
     RunTestsRequest,
     RunTestsResponse,
@@ -1266,7 +1270,12 @@ class SandboxManager:
         if out.exit_code != 0 or not parsed.get("ok"):
             err_code = str(parsed.get("error_code") or "SANDBOX_TOOL_ERROR")
             err_msg = str(parsed.get("message") or stderr_text or f"{operation} failed")
-            status = 404 if err_code == "NOT_FOUND" else 422
+            if err_code == "NOT_FOUND":
+                status = 404
+            elif err_code == "EXPORT_LIMIT_EXCEEDED":
+                status = 413
+            else:
+                status = 422
             raise SandboxToolError(err_msg, error_code=err_code, http_status=status)
 
         result_obj = parsed.get("result")
@@ -1449,6 +1458,215 @@ class SandboxManager:
             files=files,
             diff_text=diff_text,
             truncated=truncated,
+        )
+
+    @staticmethod
+    def _normalize_scope_paths(allowed_paths: list[str]) -> set[str]:
+        normalized: set[str] = set()
+        for raw in allowed_paths:
+            stripped = raw.strip()
+            if (
+                not stripped
+                or stripped.startswith(("/", "\\"))
+                or "\\" in stripped
+                or ".." in stripped.split("/")
+            ):
+                raise SandboxToolError(
+                    f"Invalid allowed_path: {raw!r}",
+                    error_code="SCOPE_VIOLATION",
+                    http_status=422,
+                )
+            parts = [p for p in stripped.split("/") if p not in {"", "."}]
+            if not parts:
+                raise SandboxToolError(
+                    f"Invalid allowed_path: {raw!r}",
+                    error_code="SCOPE_VIOLATION",
+                    http_status=422,
+                )
+            normalized.add("/".join(parts))
+        return normalized
+
+    async def export_changed_files(
+        self,
+        run_id: str,
+        request: ExportChangedFilesRequest,
+    ) -> ExportChangedFilesResponse:
+        """Export changed files as base64 after enforcing scope, safety, and size caps."""
+        info = await self.get_sandbox(run_id)
+        allowed_set = self._normalize_scope_paths(request.allowed_paths)
+        git_prefix = self._git_prefix()
+
+        # Intent-to-add safe untracked files so newly created files appear in git diff --raw.
+        untracked_out = await asyncio.to_thread(
+            self._docker.exec_in_container,
+            info.container_id,
+            [*git_prefix, "ls-files", "--others", "--exclude-standard", "-z"],
+            user=EXPECTED_SANDBOX_USER,
+            workdir="/workspace",
+        )
+        if untracked_out.exit_code == 0 and untracked_out.stdout:
+            safe_untracked = [
+                p
+                for p in untracked_out.stdout.decode("utf-8", errors="replace").split("\x00")
+                if p and _is_safe_untracked_diff_path(p)
+            ]
+            if safe_untracked:
+                await asyncio.to_thread(
+                    self._docker.exec_in_container,
+                    info.container_id,
+                    [*git_prefix, "add", "-N", "--", *safe_untracked],
+                    user=EXPECTED_SANDBOX_USER,
+                    workdir="/workspace",
+                )
+
+        raw_out = await asyncio.to_thread(
+            self._docker.exec_in_container,
+            info.container_id,
+            [*git_prefix, "diff", "--raw", "-z", "--no-renames", info.base_sha],
+            user=EXPECTED_SANDBOX_USER,
+            workdir="/workspace",
+        )
+        if raw_out.exit_code != 0:
+            err = raw_out.stderr.decode("utf-8", errors="replace").strip()
+            raise SandboxToolError(f"git diff --raw failed: {err}", http_status=500)
+
+        tokens = [
+            tok for tok in raw_out.stdout.decode("utf-8", errors="replace").split("\x00") if tok
+        ]
+        if len(tokens) % 2 != 0:
+            raise SandboxToolError("Malformed git diff --raw -z output", http_status=500)
+
+        changed_paths: list[str] = []
+        for idx in range(0, len(tokens), 2):
+            header = tokens[idx]
+            rel_path = tokens[idx + 1]
+            if not header.startswith(":"):
+                raise SandboxToolError("Malformed git diff --raw entry", http_status=500)
+            fields = header[1:].split()
+            if len(fields) != 5:
+                raise SandboxToolError("Malformed git diff --raw metadata", http_status=500)
+            old_mode, new_mode, _old_sha, _new_sha, status_flag = fields
+
+            if old_mode == "120000" or new_mode == "120000":
+                raise SandboxToolError(
+                    f"Symlinks cannot be exported: {rel_path!r}",
+                    error_code="EXPORT_SYMLINK_FORBIDDEN",
+                    http_status=422,
+                )
+            if old_mode == "160000" or new_mode == "160000":
+                raise SandboxToolError(
+                    f"Submodule entries cannot be exported: {rel_path!r}",
+                    error_code="EXPORT_UNSUPPORTED_CHANGE",
+                    http_status=422,
+                )
+            if status_flag == "D":
+                raise SandboxToolError(
+                    f"Deleted files cannot be exported: {rel_path!r}",
+                    error_code="EXPORT_DELETED_FORBIDDEN",
+                    http_status=422,
+                )
+            if status_flag not in {"M", "A"}:
+                raise SandboxToolError(
+                    f"Unsupported git change status {status_flag!r} for {rel_path!r}",
+                    error_code="EXPORT_UNSUPPORTED_CHANGE",
+                    http_status=422,
+                )
+            if (status_flag == "M" and old_mode != new_mode) or new_mode != "100644":
+                raise SandboxToolError(
+                    f"File mode changes or non-100644 modes are forbidden: {rel_path!r}",
+                    error_code="EXPORT_MODE_CHANGE_FORBIDDEN",
+                    http_status=422,
+                )
+            if is_sensitive_path(rel_path):
+                raise SandboxToolError(
+                    f"Sensitive file cannot be exported: {rel_path!r}",
+                    error_code="SECURITY_ERROR",
+                    http_status=422,
+                )
+            if rel_path not in allowed_set:
+                raise SandboxToolError(
+                    f"Changed file {rel_path!r} is outside approved scope",
+                    error_code="SCOPE_VIOLATION",
+                    http_status=422,
+                )
+            changed_paths.append(rel_path)
+
+        if len(changed_paths) > self._settings.SANDBOX_EXPORT_MAX_FILES:
+            raise SandboxToolError(
+                f"Changed files count ({len(changed_paths)}) exceeds cap "
+                f"({self._settings.SANDBOX_EXPORT_MAX_FILES})",
+                error_code="EXPORT_LIMIT_EXCEEDED",
+                http_status=413,
+            )
+
+        numstat_out = await asyncio.to_thread(
+            self._docker.exec_in_container,
+            info.container_id,
+            [*git_prefix, "diff", "--numstat", "-z", info.base_sha],
+            user=EXPECTED_SANDBOX_USER,
+            workdir="/workspace",
+        )
+        if numstat_out.exit_code == 0 and numstat_out.stdout:
+            for entry in numstat_out.stdout.decode("utf-8", errors="replace").split("\x00"):
+                if not entry:
+                    continue
+                parts = entry.split("\t", 2)
+                if len(parts) == 3 and parts[0] == "-" and parts[1] == "-":
+                    raise SandboxToolError(
+                        f"Binary diff detected for {parts[2]!r}",
+                        error_code="BINARY_FILE_NOT_ALLOWED",
+                        http_status=422,
+                    )
+
+        exported_items: list[ExportedFileEntry] = []
+        total_bytes = 0
+        if changed_paths:
+            tool_out = await self._run_in_container_tool(
+                run_id,
+                "export-files",
+                {
+                    "repo_path": "/workspace",
+                    "paths": changed_paths,
+                    "allowed_paths": sorted(allowed_set),
+                    "max_files": self._settings.SANDBOX_EXPORT_MAX_FILES,
+                    "max_file_bytes": self._settings.SANDBOX_EXPORT_MAX_FILE_BYTES,
+                    "max_total_bytes": self._settings.SANDBOX_EXPORT_MAX_TOTAL_BYTES,
+                },
+            )
+            exported_items = [
+                ExportedFileEntry.model_validate(item) for item in tool_out.get("files", [])
+            ]
+            total_bytes = int(tool_out.get("total_bytes") or 0)
+
+        diff = await self.get_diff(run_id)
+        diff_stats = [
+            CodeDiffFileStat(
+                path=f.path,
+                insertions=f.insertions,
+                deletions=f.deletions,
+                status=f.status,
+            )
+            for f in diff.files
+        ]
+        diff_hash = compute_canonical_hash(
+            {
+                "base_sha": diff.base_sha,
+                "branch_name": diff.branch_name,
+                "files_changed": diff.files_changed,
+                "insertions": diff.insertions,
+                "deletions": diff.deletions,
+                "files": [s.model_dump(mode="json") for s in diff_stats],
+                "diff_text": diff.diff_text,
+                "truncated": diff.truncated,
+            }
+        )
+
+        return ExportChangedFilesResponse(
+            base_sha=diff.base_sha,
+            branch_name=diff.branch_name,
+            diff_hash=diff_hash,
+            total_bytes=total_bytes,
+            files=exported_items,
         )
 
     async def exec_command(

@@ -73,6 +73,9 @@ class SandboxManagerSettings(BaseSettings):
     SANDBOX_MAX_WORKSPACE_MB: int = Field(default=500, ge=10, le=10240)
     SANDBOX_MAX_CONCURRENT: int = Field(default=2, ge=1, le=32)
     SANDBOX_OUTPUT_MAX_KB: int = Field(default=64, ge=1, le=4096)
+    SANDBOX_EXPORT_MAX_FILES: int = Field(default=20, ge=1, le=100)
+    SANDBOX_EXPORT_MAX_FILE_BYTES: int = Field(default=262_144, ge=1024, le=5_242_880)
+    SANDBOX_EXPORT_MAX_TOTAL_BYTES: int = Field(default=1_048_576, ge=1024, le=10_485_760)
 
     SANDBOX_FSIZE_LIMIT_MB: int = Field(default=32, ge=1, le=1024)
     SANDBOX_NOFILE_LIMIT: int = Field(default=256, ge=32, le=65536)

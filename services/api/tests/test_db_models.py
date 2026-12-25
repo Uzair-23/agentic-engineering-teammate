@@ -23,6 +23,7 @@ from app.models import (
     Approval,
     Artifact,
     GitHubInstallation,
+    PullRequest,
     Repository,
     Task,
     TaskRun,
@@ -470,3 +471,96 @@ async def test_task_issue_metadata_and_issue_snapshot_artifact(
     assert task.issue_title == "Handle empty payload gracefully"
     assert task.issue_url == "https://github.com/example-org/repo/issues/99"
     assert snapshot.artifact_type == "issue_snapshot"
+
+
+@pytest.mark.asyncio
+async def test_pull_request_table_constraints_and_approval_reconciliation(
+    db_session: AsyncSession,
+) -> None:
+    user, _installation, repo = await _seed_user_and_repo(db_session, email_prefix="pr-db")
+    task = Task(
+        repository_id=repo.id,
+        issue_number=101,
+        created_by=user.id,
+        idempotency_key=f"pr-db-{uuid.uuid4().hex}",
+    )
+    db_session.add(task)
+    await db_session.flush()
+
+    run = TaskRun(task_id=task.id, status=TaskStatus.AWAITING_HUMAN_REVIEW)
+    db_session.add(run)
+    await db_session.flush()
+
+    diff_art = Artifact(
+        run_id=run.id,
+        artifact_type="code_diff",
+        storage_key=f"db://runs/{run.id}/diff.json",
+        artifact_metadata={"content_hash": "d" * 64},
+    )
+    ver_art = Artifact(
+        run_id=run.id,
+        artifact_type="verification_result",
+        storage_key=f"db://runs/{run.id}/ver.json",
+        artifact_metadata={"outcome": "ready_for_review"},
+    )
+    db_session.add_all([diff_art, ver_art])
+    await db_session.flush()
+
+    final_approval = Approval(
+        run_id=run.id,
+        approval_type="final_review",
+        status="pending",
+        diff_artifact_id=diff_art.id,
+        verification_artifact_id=ver_art.id,
+        diff_hash="d" * 64,
+        verification_result_hash="e" * 64,
+        base_sha="a" * 40,
+    )
+    db_session.add(final_approval)
+    await db_session.flush()
+    assert final_approval.diff_hash == "d" * 64
+
+    pr = PullRequest(
+        task_id=task.id,
+        run_id=run.id,
+        repository_id=repo.id,
+        branch_name="agent/fix-101",
+        base_sha="a" * 40,
+        base_branch="main",
+        publish_state="PENDING",
+        last_error="err-" * 200,
+    )
+    db_session.add(pr)
+    await db_session.flush()
+    assert len(pr.last_error or "") == 500
+    assert pr.attempts == 0
+    assert pr.head_modified_externally is False
+
+    # Unique constraint on task_id rejects a second pull_requests row for the same task.
+    dup = PullRequest(
+        task_id=task.id,
+        run_id=run.id,
+        repository_id=repo.id,
+        branch_name="agent/fix-101-dup",
+        base_sha="a" * 40,
+        base_branch="main",
+    )
+    with pytest.raises(IntegrityError):
+        async with db_session.begin_nested():
+            db_session.add(dup)
+            await db_session.flush()
+
+    # Check constraints reject invalid pr_state and publish_state.
+    with pytest.raises(IntegrityError):
+        async with db_session.begin_nested():
+            await db_session.execute(
+                text("UPDATE pull_requests SET publish_state = 'INVALID' WHERE id = :id"),
+                {"id": pr.id},
+            )
+
+    with pytest.raises(IntegrityError):
+        async with db_session.begin_nested():
+            await db_session.execute(
+                text("UPDATE pull_requests SET pr_state = 'invalid' WHERE id = :id"),
+                {"id": pr.id},
+            )

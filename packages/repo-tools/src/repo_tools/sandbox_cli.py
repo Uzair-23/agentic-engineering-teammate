@@ -9,6 +9,13 @@ from typing import Any
 from pydantic import ValidationError
 
 from repo_tools.editing import ApplyEditsInput, apply_edits
+from repo_tools.exporting import (
+    ExportBinaryFileError,
+    ExportFilesInput,
+    ExportLimitError,
+    ExportScopeError,
+    export_workspace_files,
+)
 from repo_tools.repo import list_repository_files, read_file, search_code
 from repo_tools.schemas import ListRepositoryFilesInput, ReadFileInput, SearchCodeInput
 from repo_tools.security import ToolSecurityError, ToolTimeoutError
@@ -40,9 +47,19 @@ def execute_sandbox_request(operation: str, payload: dict[str, Any]) -> tuple[in
                 "ok": edit_out.applied,
                 "result": edit_out.model_dump(mode="json"),
             }
+        if operation == "export-files":
+            export_inp = ExportFilesInput.model_validate(payload)
+            export_out = export_workspace_files(export_inp)
+            return 0, {"ok": True, "result": export_out.model_dump(mode="json")}
         return 1, _error_payload("UNKNOWN_OPERATION", f"Unsupported operation: {operation!r}")
     except ValidationError as exc:
         return 1, _error_payload("VALIDATION_ERROR", str(exc))
+    except ExportScopeError as exc:
+        return 1, _error_payload("SCOPE_VIOLATION", str(exc))
+    except ExportBinaryFileError as exc:
+        return 1, _error_payload("BINARY_FILE_NOT_ALLOWED", str(exc))
+    except ExportLimitError as exc:
+        return 1, _error_payload("EXPORT_LIMIT_EXCEEDED", str(exc))
     except ToolSecurityError as exc:
         return 1, _error_payload("SECURITY_ERROR", str(exc))
     except ToolTimeoutError as exc:
