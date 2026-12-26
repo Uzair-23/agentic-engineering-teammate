@@ -4,7 +4,9 @@ import Link from "next/link";
 import { useParams } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CodingReviewSection } from "@/components/coding-review-section";
+import { FailureExplanation } from "@/components/failure-explanation";
 import { FinalReviewSection } from "@/components/final-review-section";
+import { LiveStatusPill } from "@/components/live-status-pill";
 import { PlanReviewSection } from "@/components/plan-review-section";
 import { StatusBadge } from "@/components/status-badge";
 import { VerificationSection } from "@/components/verification-section";
@@ -19,6 +21,7 @@ import {
   getTaskInvestigation,
   getTaskPlan,
   getTaskPullRequest,
+  getTaskStreamUrl,
   getTaskVerification,
   listTaskEvents,
   listTaskExecutions,
@@ -28,6 +31,7 @@ import {
   type ApiFinalReviewDecision,
   type ApiPlanDecision,
   type CodeEvidence,
+  type EventEnvelope,
   type FinalReviewRead,
   type InvestigationReport,
   type PlanVersionRead,
@@ -38,19 +42,18 @@ import {
   type TaskVerificationRead,
   type ToolExecutionRead,
 } from "@/lib/api";
+import { useEventStream } from "@/lib/use-event-stream";
 import {
   formatDurationMs,
   shouldFetchCodingArtifacts,
 } from "@/lib/coding-helpers";
 import { shouldFetchVerification } from "@/lib/verification-helpers";
 import {
-  APPROVAL_POLL_INTERVAL_MS,
   canCancelTaskStatus,
   getPollIntervalMs,
   mapPlanDecisionError,
 } from "@/lib/plan-helpers";
 
-const MAX_BACKOFF_INTERVAL_MS = 30000;
 const REPORT_READY_STAGES = new Set<string>([
   "investigation_complete",
   "plan_validated",
@@ -552,7 +555,7 @@ function TaskDetailContent({ taskId }: { taskId: string }) {
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
   const [pollError, setPollError] = useState<string | null>(null);
-  const [nextPollDelayMs, setNextPollDelayMs] = useState<number | null>(null);
+  const [initialMaxSeq, setInitialMaxSeq] = useState<number>(0);
 
   const [reportLoading, setReportLoading] = useState<boolean>(false);
   const [reportError, setReportError] = useState<string | null>(null);
@@ -603,7 +606,6 @@ function TaskDetailContent({ taskId }: { taskId: string }) {
   const [cancelError, setCancelError] = useState<string | null>(null);
   const [refreshNonce, setRefreshNonce] = useState<number>(0);
 
-  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mountedRef = useRef<boolean>(true);
   const reportLoadedRef = useRef<boolean>(false);
   const hasLoadedTaskRef = useRef<boolean>(false);
@@ -793,32 +795,27 @@ function TaskDetailContent({ taskId }: { taskId: string }) {
     }
   }, []);
 
-  useEffect(() => {
-    mountedRef.current = true;
-    let cancelled = false;
-    let consecutiveErrors = 0;
-
-    async function runPoll(isInitial: boolean) {
-      if (timerRef.current !== null) {
-        clearTimeout(timerRef.current);
-        timerRef.current = null;
-      }
-
+  const loadTaskAndArtifacts = useCallback(
+    async (isInitial: boolean) => {
       try {
         const [taskData, eventsData] = await Promise.all([
           getTask(taskId),
           listTaskEvents(taskId, 100, 0),
         ]);
-        if (cancelled || !mountedRef.current) {
+        if (!mountedRef.current) {
           return;
         }
 
-        consecutiveErrors = 0;
         hasLoadedTaskRef.current = true;
         setPollError(null);
         setError(null);
         setTask(taskData);
         setEvents(eventsData.items);
+        const maxSeq = eventsData.items.reduce(
+          (acc, ev) => (typeof ev.seq === "number" && ev.seq > acc ? ev.seq : acc),
+          0,
+        );
+        setInitialMaxSeq((prev) => Math.max(prev, maxSeq));
         setLoading(false);
 
         const shouldFetchReport =
@@ -865,18 +862,8 @@ function TaskDetailContent({ taskId }: { taskId: string }) {
         ) {
           void fetchPullRequest(taskId);
         }
-
-        const nextInterval = getPollIntervalMs(taskData);
-        if (nextInterval !== null) {
-          setNextPollDelayMs(nextInterval);
-          timerRef.current = setTimeout(() => {
-            void runPoll(false);
-          }, nextInterval);
-        } else {
-          setNextPollDelayMs(null);
-        }
       } catch (err) {
-        if (cancelled || !mountedRef.current) {
+        if (!mountedRef.current) {
           return;
         }
         const message =
@@ -884,46 +871,87 @@ function TaskDetailContent({ taskId }: { taskId: string }) {
         if (isInitial || !hasLoadedTaskRef.current) {
           setError(message);
           setLoading(false);
-          setNextPollDelayMs(null);
           return;
         }
-
-        consecutiveErrors += 1;
-        const exponent = Math.min(consecutiveErrors - 1, 4);
-        const delayMs = Math.min(
-          MAX_BACKOFF_INTERVAL_MS,
-          APPROVAL_POLL_INTERVAL_MS * 2 ** Math.max(0, exponent - 1),
-        );
-        setPollError(
-          `${message}. Backing off — retrying in ${Math.round(delayMs / 1000)}s.`,
-        );
-        setNextPollDelayMs(delayMs);
-        timerRef.current = setTimeout(() => {
-          void runPoll(false);
-        }, delayMs);
+        setPollError(message);
       }
-    }
+    },
+    [
+      taskId,
+      fetchInvestigation,
+      fetchPlan,
+      fetchCodingOutputs,
+      fetchVerification,
+      fetchFinalReview,
+      fetchPullRequest,
+    ],
+  );
 
-    void runPoll(refreshNonce === 0);
-
+  useEffect(() => {
+    mountedRef.current = true;
+    const timer = setTimeout(() => {
+      void loadTaskAndArtifacts(refreshNonce === 0);
+    }, 0);
     return () => {
-      cancelled = true;
+      clearTimeout(timer);
       mountedRef.current = false;
-      if (timerRef.current !== null) {
-        clearTimeout(timerRef.current);
-        timerRef.current = null;
-      }
     };
-  }, [
-    taskId,
-    refreshNonce,
-    fetchInvestigation,
-    fetchPlan,
-    fetchCodingOutputs,
-    fetchVerification,
-    fetchFinalReview,
-    fetchPullRequest,
-  ]);
+  }, [loadTaskAndArtifacts, refreshNonce]);
+
+  const isTerminalTask =
+    task?.status === "COMPLETED" ||
+    task?.status === "FAILED" ||
+    task?.status === "CANCELLED";
+
+  const stream = useEventStream({
+    url: (() => {
+      if (!task || isTerminalTask) {
+        return null;
+      }
+      try {
+        return getTaskStreamUrl(taskId, initialMaxSeq);
+      } catch {
+        return null;
+      }
+    })(),
+    initialSeq: initialMaxSeq,
+    onEnvelope: (env: EventEnvelope) => {
+      setEvents((prev) => {
+        if (prev.some((e) => e.id === env.id || e.seq === env.seq)) {
+          return prev;
+        }
+        const next: AgentEvent = {
+          id: env.id,
+          task_id: env.task_id,
+          run_id: env.run_id,
+          seq: env.seq,
+          agent: "worker",
+          event_type: env.type,
+          payload: env.data,
+          created_at: env.ts,
+        };
+        return [...prev, next].sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0));
+      });
+    },
+    onTaskState: () => {
+      void loadTaskAndArtifacts(false);
+    },
+    onEnd: () => {
+      void loadTaskAndArtifacts(false);
+    },
+    onCatchUp: async (afterSeq) => {
+      const res = await listTaskEvents(taskId, 100, 0, afterSeq);
+      setEvents((prev) => {
+        const seen = new Set(prev.map((e) => e.id));
+        const added = res.items.filter((e) => !seen.has(e.id));
+        return added.length > 0 ? [...prev, ...added] : prev;
+      });
+      await loadTaskAndArtifacts(false);
+    },
+    onPoll: async () => {
+      await loadTaskAndArtifacts(false);
+    },
+  });
 
   async function handleFinalReviewDecision(
     decision: ApiFinalReviewDecision,
@@ -1031,11 +1059,6 @@ function TaskDetailContent({ taskId }: { taskId: string }) {
         ...updated,
         run_summary: updated.run_summary ?? prev?.run_summary ?? null,
       }));
-      if (timerRef.current !== null) {
-        clearTimeout(timerRef.current);
-        timerRef.current = null;
-      }
-      setNextPollDelayMs(null);
       const eventsData = await listTaskEvents(task.id, 100, 0);
       if (mountedRef.current) {
         setEvents(eventsData.items);
@@ -1199,15 +1222,7 @@ function TaskDetailContent({ taskId }: { taskId: string }) {
           &larr; Back to tasks
         </Link>
         <div className="flex flex-wrap items-center gap-2">
-          {nextPollDelayMs !== null ? (
-            <span className="rounded-full border border-sky-500/30 bg-sky-950/30 px-2.5 py-1 text-xs text-sky-300">
-              Live updates ({Math.round(nextPollDelayMs / 1000)}s)
-            </span>
-          ) : (
-            <span className="rounded-full border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs text-zinc-400">
-              Polling stopped ({formatStageLabel(task.current_stage ?? task.status)})
-            </span>
-          )}
+          <LiveStatusPill mode={stream.mode} />
           <Link
             href={`/tasks/${encodeURIComponent(task.id)}/report`}
             className="rounded border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800"
@@ -1238,6 +1253,10 @@ function TaskDetailContent({ taskId }: { taskId: string }) {
         <div className="rounded-lg border border-amber-500/40 bg-amber-950/30 px-4 py-3 text-sm text-amber-200">
           Live refresh error: {pollError}
         </div>
+      )}
+
+      {task.failure_reason && (
+        <FailureExplanation code={task.failure_reason} />
       )}
 
       {cancelError && (

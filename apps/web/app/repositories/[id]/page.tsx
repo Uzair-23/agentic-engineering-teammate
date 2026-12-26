@@ -6,8 +6,10 @@ import { useEffect, useState } from "react";
 import {
   ApiError,
   createTask,
+  getDashboardSummary,
   getRepositoryIssueDetail,
   listRepositoryIssues,
+  type DashboardRepositorySummary,
   type RepositoryIssueDetail,
   type RepositoryIssueListResponse,
 } from "@/lib/api";
@@ -53,6 +55,7 @@ export default function RepositoryIssuesPage() {
   const router = useRouter();
   const repositoryId = typeof params.id === "string" ? params.id : "";
 
+  const [repoMeta, setRepoMeta] = useState<DashboardRepositorySummary | null>(null);
   const [page, setPage] = useState<number>(1);
   const [issuesData, setIssuesData] =
     useState<RepositoryIssueListResponse | null>(null);
@@ -68,6 +71,30 @@ export default function RepositoryIssuesPage() {
 
   const [creatingTask, setCreatingTask] = useState<boolean>(false);
   const [createError, setCreateError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!repositoryId) {
+      return;
+    }
+    let active = true;
+    void getDashboardSummary()
+      .then((summary) => {
+        if (!active) {
+          return;
+        }
+        const match =
+          summary.repositories.find((r) => r.id === repositoryId) ?? null;
+        setRepoMeta(match);
+      })
+      .catch(() => {
+        if (active) {
+          setRepoMeta(null);
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [repositoryId]);
 
   useEffect(() => {
     if (!repositoryId) {
@@ -197,11 +224,40 @@ export default function RepositoryIssuesPage() {
             &larr; Back to Repositories
           </Link>
           <h1 className="mt-2 text-2xl font-semibold tracking-tight">
-            Open Issues
+            {repoMeta ? `${repoMeta.owner}/${repoMeta.name}` : "Open Issues"}
           </h1>
           <p className="mt-1 font-mono text-xs text-slate-500 dark:text-zinc-400">
             Repository: {repositoryId || "—"}
           </p>
+          {repoMeta && (
+            <div className="mt-3 flex flex-wrap items-center gap-2 text-xs">
+              <span
+                className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 font-medium ${
+                  repoMeta.supported
+                    ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200"
+                    : "bg-amber-100 text-amber-900 dark:bg-amber-950 dark:text-amber-200"
+                }`}
+              >
+                <span aria-hidden="true">{repoMeta.supported ? "✓" : "!"}</span>
+                <span>
+                  {repoMeta.supported
+                    ? `Supported (${repoMeta.language ?? "Python"})`
+                    : `Unsupported (${repoMeta.language ?? "Unknown"})`}
+                </span>
+              </span>
+              <span className="text-slate-600 dark:text-zinc-400">
+                Default branch: {repoMeta.default_branch}
+              </span>
+              <span className="text-slate-600 dark:text-zinc-400">
+                Open tasks: {repoMeta.open_task_count}
+              </span>
+              {repoMeta.unsupported_reason && (
+                <span className="text-amber-800 dark:text-amber-300">
+                  Reason: {repoMeta.unsupported_reason}
+                </span>
+              )}
+            </div>
+          )}
         </div>
       </div>
 
