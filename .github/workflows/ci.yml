@@ -271,6 +271,22 @@ jobs:
           NEXT_PUBLIC_API_BASE_URL: http://localhost:8000
         run: npm run build
 
+      - name: Install Playwright Chromium
+        run: npx playwright install chromium --with-deps
+
+      - name: Run offline Playwright smoke tests
+        env:
+          NEXT_PUBLIC_API_BASE_URL: http://localhost:8000
+          E2E_BASE_URL: http://localhost:3001
+        run: npx next start -p 3001 &
+          SERVER_PID=$!;
+          trap "kill $SERVER_PID 2>/dev/null || true" EXIT;
+          for i in $(seq 1 30); do
+            if curl -sf http://localhost:3001 >/dev/null; then break; fi;
+            sleep 1;
+          done;
+          npx playwright test e2e/task-workflows.spec.ts
+
   github-client:
     name: GitHub Client (lint, types, mocked pytest)
     runs-on: ubuntu-latest

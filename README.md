@@ -4,7 +4,7 @@ An AI software-engineering teammate that takes a well-scoped GitHub issue, inves
 
 ## Current Status
 
-**Phase 6: Verification, test runner, bounded repair loop, and diff review** (persistent sandbox lifetime with `ensure_sandbox` rematerialization and `POST /v1/sandboxes/{run_id}/run-tests`, cached baseline comparison, deterministic pytest failure classification, optional feature-flagged `SANDBOX_DEPENDENCY_INSTALL_ENABLED` wheel-only installer behind an allowlisted `egress-proxy`, bounded repair loop (`REPAIR_MAX_ATTEMPTS=2`), deterministic pre-checked and citation-verified diff review, `GET /api/v1/tasks/{id}/verification` + `verification_summary`, `/tasks/[id]` plain-text verification/review/repair UI, and `--stage verify` evaluation).
+**Phase 8: Frontend dashboard and live execution experience** (monotonic `agent_events.seq` + Redis Pub/Sub wake-ups + resumable SSE streams `/api/v1/stream` and `/api/v1/tasks/{id}/stream`, canonical `FailureReason` catalog `/api/v1/meta/failure-reasons`, `/api/v1/dashboard/summary` with 30-day denominators, `/api/v1/tasks/{id}/usage` and `/api/v1/usage/llm`, dev-only `scripts.seed_demo_tasks`, `useEventStream` hook with 10s polling fallback, responsive Next.js dashboard, `/tasks` filters + cursor pagination, tabbed `/tasks/[id]` workspace with sticky header, action banner, stage-grouped timeline, logs, and failure panel, plus Next.js security headers).
 
 ## Repository Layout
 
@@ -65,6 +65,8 @@ cd services/api
 uv sync
 uv run alembic upgrade head
 uv run python -m scripts.seed_dev_data
+# Optional (dev only): seed demo tasks covering every UI & failure state
+docker compose run --rm api python -m scripts.seed_demo_tasks
 ```
 
 *(With `DATABASE_URL` set in your shell, you can also run `make migrate` and `make seed` from the repo root.)*
