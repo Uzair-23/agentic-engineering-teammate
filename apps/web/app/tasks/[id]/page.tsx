@@ -3,18 +3,33 @@
 import Link from "next/link";
 import { useParams } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  ActionNeededBanner,
+  type ActionBannerTargetTab,
+} from "@/components/action-needed-banner";
 import { CodingReviewSection } from "@/components/coding-review-section";
 import { FailureExplanation } from "@/components/failure-explanation";
 import { FinalReviewSection } from "@/components/final-review-section";
 import { LiveStatusPill } from "@/components/live-status-pill";
 import { PlanReviewSection } from "@/components/plan-review-section";
 import { StatusBadge } from "@/components/status-badge";
+import { TaskFailurePanel } from "@/components/task-failure-panel";
+import { TaskLogsPanel } from "@/components/task-logs-panel";
+import {
+  parseTaskTabHash,
+  TaskTabs,
+  type TaskTabDefinition,
+  type TaskTabId,
+} from "@/components/task-tabs";
+import { TaskTimeline } from "@/components/task-timeline";
+import { TaskUsagePanel } from "@/components/task-usage-panel";
 import { VerificationSection } from "@/components/verification-section";
 import {
   ApiError,
   cancelTask,
   decideFinalReview,
   decideTaskPlan,
+  getDashboardSummary,
   getFinalReview,
   getTask,
   getTaskDiff,
@@ -22,6 +37,7 @@ import {
   getTaskPlan,
   getTaskPullRequest,
   getTaskStreamUrl,
+  getTaskUsage,
   getTaskVerification,
   listTaskEvents,
   listTaskExecutions,
@@ -39,6 +55,8 @@ import {
   type Task,
   type TaskDiffRead,
   type TaskPlanRead,
+  type TaskStateStreamPayload,
+  type TaskUsageResponse,
   type TaskVerificationRead,
   type ToolExecutionRead,
 } from "@/lib/api";
@@ -606,6 +624,12 @@ function TaskDetailContent({ taskId }: { taskId: string }) {
   const [cancelError, setCancelError] = useState<string | null>(null);
   const [refreshNonce, setRefreshNonce] = useState<number>(0);
 
+  const [activeTab, setActiveTab] = useState<TaskTabId>("overview");
+  const [usage, setUsage] = useState<TaskUsageResponse | null>(null);
+  const [repoName, setRepoName] = useState<string | null>(null);
+  const [streamExpiresAt, setStreamExpiresAt] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+
   const mountedRef = useRef<boolean>(true);
   const reportLoadedRef = useRef<boolean>(false);
   const hasLoadedTaskRef = useRef<boolean>(false);
@@ -795,12 +819,35 @@ function TaskDetailContent({ taskId }: { taskId: string }) {
     }
   }, []);
 
+  useEffect(() => {
+    if (typeof window === "undefined") {
+      return;
+    }
+    const syncFromHash = () => {
+      setActiveTab(parseTaskTabHash(window.location.hash));
+    };
+    const timer = setTimeout(syncFromHash, 0);
+    window.addEventListener("hashchange", syncFromHash);
+    return () => {
+      clearTimeout(timer);
+      window.removeEventListener("hashchange", syncFromHash);
+    };
+  }, []);
+
+  const handleSelectTab = useCallback((tabId: TaskTabId) => {
+    setActiveTab(tabId);
+    if (typeof window !== "undefined") {
+      window.history.replaceState(null, "", `#${tabId}`);
+    }
+  }, []);
+
   const loadTaskAndArtifacts = useCallback(
     async (isInitial: boolean) => {
       try {
-        const [taskData, eventsData] = await Promise.all([
+        const [taskData, eventsData, usageData] = await Promise.all([
           getTask(taskId),
           listTaskEvents(taskId, 100, 0),
+          getTaskUsage(taskId).catch(() => null),
         ]);
         if (!mountedRef.current) {
           return;
@@ -811,6 +858,24 @@ function TaskDetailContent({ taskId }: { taskId: string }) {
         setError(null);
         setTask(taskData);
         setEvents(eventsData.items);
+        if (usageData) {
+          setUsage(usageData);
+        }
+        if (isInitial) {
+          void getDashboardSummary()
+            .then((summary) => {
+              if (!mountedRef.current) {
+                return;
+              }
+              const repo = summary.repositories.find(
+                (r) => r.id === taskData.repository_id,
+              );
+              if (repo) {
+                setRepoName(`${repo.owner}/${repo.name}`);
+              }
+            })
+            .catch(() => {});
+        }
         const maxSeq = eventsData.items.reduce(
           (acc, ev) => (typeof ev.seq === "number" && ev.seq > acc ? ev.seq : acc),
           0,
@@ -933,7 +998,8 @@ function TaskDetailContent({ taskId }: { taskId: string }) {
         return [...prev, next].sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0));
       });
     },
-    onTaskState: () => {
+    onTaskState: (state: TaskStateStreamPayload) => {
+      setStreamExpiresAt(state.pending_approval_expires_at ?? null);
       void loadTaskAndArtifacts(false);
     },
     onEnd: () => {
@@ -1169,6 +1235,21 @@ function TaskDetailContent({ taskId }: { taskId: string }) {
     return latest?.event_type === "llm_rate_limit_wait";
   }, [task, events]);
 
+  const isTerminalForClock =
+    task?.status === "COMPLETED" ||
+    task?.status === "FAILED" ||
+    task?.status === "CANCELLED";
+
+  useEffect(() => {
+    if (!task || isTerminalForClock) {
+      return;
+    }
+    const timer = setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [task, isTerminalForClock]);
+
   if (loading) {
     return (
       <div className="space-y-4">
@@ -1212,51 +1293,144 @@ function TaskDetailContent({ taskId }: { taskId: string }) {
   const runSummary = task.run_summary ?? { llm_calls: 0, tokens: 0, model: null };
   const polling = isPollingActive(task);
 
+  const createdMs = new Date(task.created_at).getTime();
+  const endMs = isTerminalForClock
+    ? new Date(task.updated_at).getTime()
+    : nowMs;
+  const elapsedSeconds = Math.max(0, Math.floor((endMs - createdMs) / 1000));
+  const elapsedHours = Math.floor(elapsedSeconds / 3600);
+  const elapsedMinutes = Math.floor((elapsedSeconds % 3600) / 60);
+  const elapsedRemSeconds = elapsedSeconds % 60;
+  const elapsedText =
+    elapsedHours > 0
+      ? `${elapsedHours}h ${elapsedMinutes}m`
+      : elapsedMinutes > 0
+        ? `${elapsedMinutes}m ${elapsedRemSeconds}s`
+        : `${elapsedRemSeconds}s`;
+
+  const totalTokensDisplay = usage?.total_tokens ?? runSummary.tokens;
+  const estCostDisplay =
+    usage?.estimated_cost_usd !== null && usage?.estimated_cost_usd !== undefined
+      ? `$${usage.estimated_cost_usd.toFixed(4)} (est.)`
+      : "Not configured";
+
+  const actionExpiresAt =
+    streamExpiresAt ??
+    planData?.latest?.approval?.expires_at ??
+    finalReview?.expires_at ??
+    null;
+
+  const tabs: TaskTabDefinition[] = [
+    { id: "overview", label: "Overview" },
+    { id: "timeline", label: "Timeline", badge: events.length },
+    { id: "evidence", label: "Evidence" },
+    { id: "plan", label: "Plan" },
+    {
+      id: "changes",
+      label: "Changes",
+      badge: task.coding_summary?.files_changed ?? null,
+    },
+    { id: "tests-review", label: "Tests & Review" },
+    { id: "pull-request", label: "Pull request" },
+    { id: "logs", label: "Logs", badge: executions.length },
+    { id: "report", label: "Report" },
+  ];
+
   return (
     <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <Link
-          href="/tasks"
-          className="text-sm font-medium text-zinc-400 hover:text-zinc-100"
-        >
-          &larr; Back to tasks
-        </Link>
-        <div className="flex flex-wrap items-center gap-2">
-          <LiveStatusPill mode={stream.mode} />
-          <Link
-            href={`/tasks/${encodeURIComponent(task.id)}/report`}
-            className="rounded border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800"
-          >
-            View report
-          </Link>
-          <button
-            type="button"
-            onClick={handleManualRefresh}
-            className="rounded border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800"
-          >
-            Refresh
-          </button>
-          {canCancelTaskStatus(task.status) && (
+      <div className="sr-only" aria-live="polite">
+        Task status: {task.status}, stage: {formatStageLabel(task.current_stage)}
+      </div>
+
+      {/* Sticky Header */}
+      <header className="sticky top-0 z-20 rounded-lg border border-zinc-800 bg-zinc-950/95 p-4 backdrop-blur">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="min-w-0 space-y-1">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <Link
+                href="/tasks"
+                className="font-medium text-zinc-400 hover:text-zinc-100"
+              >
+                &larr; Tasks
+              </Link>
+              <span className="text-zinc-600">/</span>
+              <span className="font-mono text-zinc-300">
+                {repoName ?? task.repository_id}
+              </span>
+              <span className="font-mono text-zinc-400">
+                #{task.issue_number}
+              </span>
+              <StatusBadge status={task.status} />
+              <span className="rounded-full border border-zinc-700 bg-zinc-800 px-2.5 py-0.5 font-medium text-zinc-200">
+                Stage: {formatStageLabel(task.current_stage)}
+              </span>
+              {waitingForRateLimit && (
+                <span className="rounded-full border border-amber-500/50 bg-amber-950/50 px-2.5 py-0.5 font-medium text-amber-200">
+                  Waiting for rate limit
+                </span>
+              )}
+            </div>
+            <h1 className="truncate text-lg font-semibold text-zinc-100">
+              {task.issue_title ?? `Issue #${task.issue_number}`}
+            </h1>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3 text-xs">
+            <div className="flex flex-wrap items-center gap-3 rounded border border-zinc-800 bg-zinc-900/70 px-3 py-1.5">
+              <span>
+                <span className="text-zinc-400">Elapsed: </span>
+                <span className="font-mono font-semibold text-zinc-100">
+                  {elapsedText}
+                </span>
+              </span>
+              <span>
+                <span className="text-zinc-400">Tokens: </span>
+                <span className="font-mono font-semibold text-zinc-100">
+                  {totalTokensDisplay.toLocaleString()}
+                </span>
+              </span>
+              <span>
+                <span className="text-zinc-400">Cost (est.): </span>
+                <span className="font-mono font-semibold text-zinc-100">
+                  {estCostDisplay}
+                </span>
+              </span>
+            </div>
+
+            <LiveStatusPill mode={stream.mode} />
+
             <button
               type="button"
-              onClick={() => void handleCancel()}
-              disabled={isCancelling}
-              className="rounded border border-rose-500/50 bg-rose-950/40 px-3 py-1.5 text-xs font-medium text-rose-200 hover:bg-rose-900/50 disabled:cursor-not-allowed disabled:opacity-50"
+              onClick={handleManualRefresh}
+              className="rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800"
             >
-              {isCancelling ? "Cancelling..." : "Cancel task"}
+              Refresh
             </button>
-          )}
+
+            {canCancelTaskStatus(task.status) && (
+              <button
+                type="button"
+                onClick={() => void handleCancel()}
+                disabled={isCancelling}
+                className="rounded border border-rose-500/50 bg-rose-950/40 px-2.5 py-1.5 text-xs font-medium text-rose-200 hover:bg-rose-900/50 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {isCancelling ? "Cancelling..." : "Cancel"}
+              </button>
+            )}
+          </div>
         </div>
-      </div>
+      </header>
+
+      <ActionNeededBanner
+        task={task}
+        expiresAt={actionExpiresAt}
+        onJumpToTab={(tab: ActionBannerTargetTab) => handleSelectTab(tab)}
+      />
 
       {pollError && (
         <div className="rounded-lg border border-amber-500/40 bg-amber-950/30 px-4 py-3 text-sm text-amber-200">
           Live refresh error: {pollError}
         </div>
-      )}
-
-      {task.failure_reason && (
-        <FailureExplanation code={task.failure_reason} />
       )}
 
       {cancelError && (
@@ -1265,158 +1439,215 @@ function TaskDetailContent({ taskId }: { taskId: string }) {
         </div>
       )}
 
-      <section className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-6">
-        <div className="flex flex-wrap items-start justify-between gap-4">
-          <div className="space-y-1">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="font-mono text-xs text-zinc-400">
-                Issue #{task.issue_number}
-              </span>
-              <StatusBadge status={task.status} />
-              <span className="rounded-full border border-zinc-700 bg-zinc-800 px-2.5 py-0.5 text-xs font-medium text-zinc-200">
-                Stage: {formatStageLabel(task.current_stage)}
-              </span>
-              {waitingForRateLimit && (
-                <span className="rounded-full border border-amber-500/50 bg-amber-950/50 px-2.5 py-0.5 text-xs font-medium text-amber-200">
-                  Waiting for rate limit
-                </span>
+      <TaskTabs tabs={tabs} activeTab={activeTab} onSelectTab={handleSelectTab} />
+
+      {/* Tab: Overview */}
+      <div
+        role="tabpanel"
+        id="tabpanel-overview"
+        aria-labelledby="tab-overview"
+        hidden={activeTab !== "overview"}
+        className="space-y-6"
+      >
+        <TaskFailurePanel
+          task={task}
+          events={events}
+          executions={executions}
+        />
+
+        <section className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-6">
+          <div className="flex flex-wrap items-start justify-between gap-4">
+            <div className="space-y-1">
+              <h2 className="text-base font-semibold text-zinc-100">
+                Task Summary
+              </h2>
+              {issueHref ? (
+                <a
+                  href={issueHref}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-block text-xs text-sky-400 hover:underline"
+                >
+                  {issueHref}
+                </a>
+              ) : task.issue_url ? (
+                <p className="text-xs text-zinc-400">{task.issue_url}</p>
+              ) : null}
+            </div>
+
+            <div className="grid grid-cols-2 gap-3 rounded-lg border border-zinc-800 bg-zinc-950/70 p-3 text-xs sm:grid-cols-3">
+              <div>
+                <div className="text-zinc-400">LLM calls</div>
+                <div className="mt-0.5 font-mono text-sm font-semibold text-zinc-100">
+                  {runSummary.llm_calls}
+                </div>
+              </div>
+              <div>
+                <div className="text-zinc-400">Tokens</div>
+                <div className="mt-0.5 font-mono text-sm font-semibold text-zinc-100">
+                  {runSummary.tokens.toLocaleString()}
+                </div>
+              </div>
+              <div>
+                <div className="text-zinc-400">Model</div>
+                <div className="mt-0.5 max-w-[160px] truncate font-mono text-xs font-medium text-zinc-200">
+                  {runSummary.model ?? "—"}
+                </div>
+              </div>
+              {task.coding_summary && (
+                <>
+                  <div>
+                    <div className="text-zinc-400">Files changed</div>
+                    <div className="mt-0.5 font-mono text-sm font-semibold text-zinc-100">
+                      {task.coding_summary.files_changed}{" "}
+                      <span className="text-xs font-normal text-emerald-300">
+                        +{task.coding_summary.lines_added}
+                      </span>{" "}
+                      <span className="text-xs font-normal text-rose-300">
+                        -{task.coding_summary.lines_removed}
+                      </span>
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-zinc-400">Static checks</div>
+                    <div className="mt-0.5 font-mono text-xs font-semibold text-zinc-100">
+                      {task.coding_summary.static_checks_passed === true
+                        ? "Passed"
+                        : task.coding_summary.static_checks_passed === false
+                          ? "Issues"
+                          : "—"}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-zinc-400">Sandbox time</div>
+                    <div className="mt-0.5 font-mono text-xs font-semibold text-zinc-100">
+                      {formatDurationMs(task.coding_summary.sandbox_duration_ms)}
+                    </div>
+                  </div>
+                </>
               )}
             </div>
-            <h1 className="text-xl font-semibold text-zinc-100">
-              {task.issue_title ?? `Issue #${task.issue_number}`}
-            </h1>
-            {issueHref ? (
-              <a
-                href={issueHref}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-block text-xs text-sky-400 hover:underline"
-              >
-                {issueHref}
-              </a>
-            ) : task.issue_url ? (
-              <p className="text-xs text-zinc-400">{task.issue_url}</p>
-            ) : null}
           </div>
 
-          <div className="grid grid-cols-3 gap-3 rounded-lg border border-zinc-800 bg-zinc-950/70 p-3 text-xs">
-            <div>
-              <div className="text-zinc-400">LLM calls</div>
-              <div className="mt-0.5 font-mono text-sm font-semibold text-zinc-100">
-                {runSummary.llm_calls}
-              </div>
+          {task.failure_reason && (
+            <div className="mt-4">
+              <FailureExplanation code={task.failure_reason} />
             </div>
-            <div>
-              <div className="text-zinc-400">Tokens</div>
-              <div className="mt-0.5 font-mono text-sm font-semibold text-zinc-100">
-                {runSummary.tokens.toLocaleString()}
-              </div>
-            </div>
-            <div>
-              <div className="text-zinc-400">Model</div>
-              <div className="mt-0.5 max-w-[160px] truncate font-mono text-xs font-medium text-zinc-200">
-                {runSummary.model ?? "—"}
-              </div>
-            </div>
-            {task.coding_summary && (
-              <>
-                <div>
-                  <div className="text-zinc-400">Files changed</div>
-                  <div className="mt-0.5 font-mono text-sm font-semibold text-zinc-100">
-                    {task.coding_summary.files_changed}{" "}
-                    <span className="text-xs font-normal text-emerald-300">
-                      +{task.coding_summary.lines_added}
-                    </span>{" "}
-                    <span className="text-xs font-normal text-rose-300">
-                      -{task.coding_summary.lines_removed}
-                    </span>
-                  </div>
-                </div>
-                <div>
-                  <div className="text-zinc-400">Static checks</div>
-                  <div className="mt-0.5 font-mono text-xs font-semibold text-zinc-100">
-                    {task.coding_summary.static_checks_passed === true
-                      ? "Passed"
-                      : task.coding_summary.static_checks_passed === false
-                        ? "Issues"
-                        : "—"}
-                  </div>
-                </div>
-                <div>
-                  <div className="text-zinc-400">Sandbox time</div>
-                  <div className="mt-0.5 font-mono text-xs font-semibold text-zinc-100">
-                    {formatDurationMs(task.coding_summary.sandbox_duration_ms)}
-                  </div>
-                </div>
-              </>
-            )}
-          </div>
-        </div>
+          )}
+        </section>
 
-        {task.failure_reason && (
-          <div className="mt-4 rounded border border-rose-500/40 bg-rose-950/30 p-3 text-sm text-rose-200">
-            <span className="font-semibold">Failure reason: </span>
-            {task.failure_reason}
-          </div>
-        )}
-      </section>
+        <TaskUsagePanel usage={usage} />
+      </div>
 
-      <FinalReviewSection
-        task={task}
-        finalReview={finalReview}
-        finalReviewLoading={finalReviewLoading}
-        finalReviewError={finalReviewError}
-        pullRequest={pullRequest}
-        pullRequestLoading={pullRequestLoading}
-        pullRequestError={pullRequestError}
-        submittingDecision={submittingFinalDecision}
-        decisionError={finalDecisionError}
-        refreshingPr={refreshingPr}
-        retryingPr={retryingPr}
-        prActionError={prActionError}
-        onRetryLoadFinalReview={() => void fetchFinalReview(task.id)}
-        onSubmitDecision={handleFinalReviewDecision}
-        onRefreshPullRequest={handleRefreshPullRequest}
-        onRetryPullRequest={handleRetryPullRequest}
-      />
+      {/* Tab: Timeline */}
+      <div
+        role="tabpanel"
+        id="tabpanel-timeline"
+        aria-labelledby="tab-timeline"
+        hidden={activeTab !== "timeline"}
+      >
+        <TaskTimeline
+          events={events}
+          executions={executions}
+          stageDurations={usage?.stage_durations}
+        />
+      </div>
 
-      <PlanReviewSection
-        task={task}
-        planData={planData}
-        planLoading={planLoading}
-        planError={planError}
-        planChecked={planChecked}
-        submittingAction={submittingDecision}
-        decisionError={decisionError}
-        onRetryLoad={() => void fetchPlan(task.id)}
-        onSubmitDecision={handlePlanDecision}
-      />
+      {/* Tab: Pull request */}
+      <div
+        role="tabpanel"
+        id="tabpanel-pull-request"
+        aria-labelledby="tab-pull-request"
+        hidden={activeTab !== "pull-request"}
+      >
+        <FinalReviewSection
+          task={task}
+          finalReview={finalReview}
+          finalReviewLoading={finalReviewLoading}
+          finalReviewError={finalReviewError}
+          pullRequest={pullRequest}
+          pullRequestLoading={pullRequestLoading}
+          pullRequestError={pullRequestError}
+          submittingDecision={submittingFinalDecision}
+          decisionError={finalDecisionError}
+          refreshingPr={refreshingPr}
+          retryingPr={retryingPr}
+          prActionError={prActionError}
+          onRetryLoadFinalReview={() => void fetchFinalReview(task.id)}
+          onSubmitDecision={handleFinalReviewDecision}
+          onRefreshPullRequest={handleRefreshPullRequest}
+          onRetryPullRequest={handleRetryPullRequest}
+        />
+      </div>
 
-      <VerificationSection
-        task={task}
-        data={verificationData}
-        loading={verificationLoading}
-        error={verificationError}
-        checked={verificationChecked}
-        onRetry={() => void fetchVerification(task.id)}
-      />
+      {/* Tab: Plan */}
+      <div
+        role="tabpanel"
+        id="tabpanel-plan"
+        aria-labelledby="tab-plan"
+        hidden={activeTab !== "plan"}
+      >
+        <PlanReviewSection
+          task={task}
+          planData={planData}
+          planLoading={planLoading}
+          planError={planError}
+          planChecked={planChecked}
+          submittingAction={submittingDecision}
+          decisionError={decisionError}
+          onRetryLoad={() => void fetchPlan(task.id)}
+          onSubmitDecision={handlePlanDecision}
+        />
+      </div>
 
-      <CodingReviewSection
-        task={task}
-        diffData={diffData}
-        diffLoading={diffLoading}
-        diffError={diffError}
-        diffChecked={diffChecked}
-        executions={executions}
-        executionsLoading={executionsLoading}
-        executionsError={executionsError}
-        onRetry={() => void fetchCodingOutputs(task.id)}
-      />
+      {/* Tab: Tests & Review */}
+      <div
+        role="tabpanel"
+        id="tabpanel-tests-review"
+        aria-labelledby="tab-tests-review"
+        hidden={activeTab !== "tests-review"}
+      >
+        <VerificationSection
+          task={task}
+          data={verificationData}
+          loading={verificationLoading}
+          error={verificationError}
+          checked={verificationChecked}
+          onRetry={() => void fetchVerification(task.id)}
+        />
+      </div>
 
-      <div className="grid gap-6 lg:grid-cols-3">
+      {/* Tab: Changes */}
+      <div
+        role="tabpanel"
+        id="tabpanel-changes"
+        aria-labelledby="tab-changes"
+        hidden={activeTab !== "changes"}
+        className="overflow-x-auto"
+      >
+        <CodingReviewSection
+          task={task}
+          diffData={diffData}
+          diffLoading={diffLoading}
+          diffError={diffError}
+          diffChecked={diffChecked}
+          executions={executions}
+          executionsLoading={executionsLoading}
+          executionsError={executionsError}
+          onRetry={() => void fetchCodingOutputs(task.id)}
+        />
+      </div>
+
+      {/* Tab: Evidence */}
+      <div
+        role="tabpanel"
+        id="tabpanel-evidence"
+        aria-labelledby="tab-evidence"
+        hidden={activeTab !== "evidence"}
+      >
         <section
           id="investigation-report"
-          className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-6 lg:col-span-2"
+          className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-6"
         >
           <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
             <h2 className="text-lg font-semibold text-zinc-100">
@@ -1703,47 +1934,38 @@ function TaskDetailContent({ taskId }: { taskId: string }) {
             </div>
           )}
         </section>
+      </div>
 
-        <section className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-6">
-          <h2 className="mb-4 text-lg font-semibold text-zinc-100">
-            Stage Timeline
-          </h2>
-          {events.length === 0 ? (
-            <p className="text-sm text-zinc-400">No events recorded yet.</p>
-          ) : (
-            <ol className="space-y-3">
-              {events.map((event) => {
-                const entry = describeEvent(event);
-                const borderClass =
-                  entry.tone === "rate_limit"
-                    ? "border-amber-500/50 bg-amber-950/20"
-                    : entry.tone === "error"
-                      ? "border-rose-500/40 bg-rose-950/20"
-                      : entry.tone === "success"
-                        ? "border-emerald-500/40 bg-emerald-950/20"
-                        : entry.tone === "cancelled"
-                          ? "border-zinc-700 bg-zinc-900/80"
-                          : "border-zinc-800 bg-zinc-950/50";
-                return (
-                  <li
-                    key={event.id}
-                    className={`rounded border p-3 ${borderClass}`}
-                  >
-                    <div className="flex items-start justify-between gap-2">
-                      <span className="text-sm font-medium text-zinc-100">
-                        {entry.title}
-                      </span>
-                      <span className="shrink-0 font-mono text-[11px] text-zinc-400">
-                        {new Date(event.created_at).toLocaleTimeString()}
-                      </span>
-                    </div>
-                    <p className="mt-1 text-xs text-zinc-300">{entry.detail}</p>
-                  </li>
-                );
-              })}
-            </ol>
-          )}
-        </section>
+      {/* Tab: Logs */}
+      <div
+        role="tabpanel"
+        id="tabpanel-logs"
+        aria-labelledby="tab-logs"
+        hidden={activeTab !== "logs"}
+      >
+        <TaskLogsPanel executions={executions} />
+      </div>
+
+      {/* Tab: Report */}
+      <div
+        role="tabpanel"
+        id="tabpanel-report"
+        aria-labelledby="tab-report"
+        hidden={activeTab !== "report"}
+        className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-6 space-y-4"
+      >
+        <h2 className="text-lg font-semibold text-zinc-100">
+          Consolidated Final Report
+        </h2>
+        <p className="text-sm text-zinc-400">
+          View the full consolidated report combining investigation evidence, approved plan, diff, verification results, and pull request metadata.
+        </p>
+        <Link
+          href={`/tasks/${encodeURIComponent(task.id)}/report`}
+          className="inline-flex items-center rounded-md bg-sky-600 px-4 py-2 text-xs font-semibold text-white hover:bg-sky-500"
+        >
+          Open Full Report Page
+        </Link>
       </div>
     </div>
   );
