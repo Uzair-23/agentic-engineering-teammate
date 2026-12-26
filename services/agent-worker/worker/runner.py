@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -273,7 +274,7 @@ async def run_investigation_async(
     lock_key = run_lock_key(run_uuid)
     lock_acquired = False
     run_dir: Path | None = None
-    audit = AuditRecorder(resolved_session_factory)
+    audit = AuditRecorder(resolved_session_factory, redis_client=resolved_redis)
     current_stage = "analyzing"
     ctx: WorkerExecutionContext | None = None
 
@@ -678,7 +679,7 @@ async def run_resume_async(
     lock_key = run_lock_key(run_uuid)
     lock_acquired = False
     run_dir: Path | None = None
-    audit = AuditRecorder(resolved_session_factory)
+    audit = AuditRecorder(resolved_session_factory, redis_client=resolved_redis)
     task_uuid: UUID | None = None
     ctx: WorkerExecutionContext | None = None
     current_stage = "await_plan_approval"
@@ -1116,6 +1117,35 @@ async def sweep_approvals_async(
                 )
                 expired_count += 1
             await session.commit()
+
+        if expired_count > 0:
+            try:
+                sweeper_redis: Redis = Redis.from_url(
+                    resolved_settings.resolved_broker_url(),
+                    socket_connect_timeout=2.0,
+                    socket_timeout=2.0,
+                )
+                try:
+                    async with resolved_session_factory() as wake_session:
+                        for approval in expired_rows:
+                            run_obj = (
+                                await wake_session.execute(
+                                    select(TaskRun.task_id, Task.created_by)
+                                    .join(Task, TaskRun.task_id == Task.id)
+                                    .where(TaskRun.id == approval.run_id)
+                                )
+                            ).first()
+                            if run_obj is not None:
+                                msg = json.dumps(
+                                    {"task_id": str(run_obj[0]), "type": "approval_expired"},
+                                    separators=(",", ":"),
+                                )
+                                await sweeper_redis.publish(f"stream:task:{run_obj[0]}", msg)
+                                await sweeper_redis.publish(f"stream:user:{run_obj[1]}", msg)
+                finally:
+                    await sweeper_redis.aclose()
+            except Exception:
+                pass
 
         # (b) Re-enqueue decided approvals that still have applied_at IS NULL after 30s.
         to_enqueue: list[tuple[str, str]] = []

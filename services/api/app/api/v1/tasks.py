@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import base64
 import math
 from datetime import UTC, datetime
-from typing import Annotated, Any, NoReturn, cast
+from typing import Annotated, Any, Literal, NoReturn, cast
 from uuid import UUID
 
 import structlog
@@ -35,7 +36,7 @@ from shared_schemas import (
     build_pr_title,
     compute_canonical_hash,
 )
-from sqlalchemy import func, select, update
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 
 from app.api.deps import (
@@ -89,6 +90,7 @@ from app.schemas import (
     TaskVerificationSummary,
     ToolExecutionRead,
 )
+from app.services.event_stream import publish_stream_wakeup
 from app.services.issue_snapshot import build_issue_snapshot
 from app.services.task_queue import CANCEL_FLAG_TTL_SECONDS, cancel_flag_key
 
@@ -244,6 +246,7 @@ async def create_task(
     settings: AppSettings,
     github_client: OptionalGitHubAppClient,
     task_enqueuer: TaskEnqueuerDep,
+    redis: RedisClient,
     idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ) -> TaskRead:
     """Create a durable task, run, snapshot artifact, and events idempotently."""
@@ -425,6 +428,7 @@ async def create_task(
 
     await session.commit()
     await session.refresh(task)
+    await publish_stream_wakeup(redis, task_id=task.id, user_id=current_user.id)
 
     try:
         celery_task_id = await task_enqueuer.enqueue_investigation(task.id, run.id)
@@ -454,6 +458,7 @@ async def create_task(
         )
         await session.commit()
         await session.refresh(task)
+        await publish_stream_wakeup(redis, task_id=task.id, user_id=current_user.id)
 
     response.status_code = status.HTTP_201_CREATED
     return TaskRead.model_validate(task)
@@ -520,6 +525,7 @@ async def cancel_task(
 
     await session.commit()
     await session.refresh(task)
+    await publish_stream_wakeup(redis, task_id=task.id, user_id=current_user.id)
     return TaskRead.model_validate(task)
 
 
@@ -773,35 +779,114 @@ async def _load_run_summaries(
     return run_summaries, coding_summaries, verification_summaries
 
 
+TaskStatusGroup = Literal["waiting_for_me", "running", "finished", "failed"]
+
+
+def _encode_task_cursor(created_at: datetime, task_id: UUID) -> str:
+    raw = f"{created_at.isoformat()}|{task_id}"
+    return base64.urlsafe_b64encode(raw.encode("utf-8")).decode("ascii")
+
+
+def _decode_task_cursor(cursor: str) -> tuple[datetime, UUID]:
+    try:
+        raw = base64.urlsafe_b64decode(cursor.encode("ascii")).decode("utf-8")
+        ts_str, id_str = raw.split("|", 1)
+        return datetime.fromisoformat(ts_str), UUID(id_str)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid pagination cursor",
+        ) from exc
+
+
 @router.get("", response_model=PaginatedResponse[TaskRead])
 async def list_tasks(
     current_user: CurrentUser,
     session: DbSession,
+    status_group: TaskStatusGroup | None = None,
+    repository_id: UUID | None = None,
+    q: Annotated[str | None, Query(max_length=200)] = None,
+    cursor: str | None = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> PaginatedResponse[TaskRead]:
-    """List tasks created by the current user, ordered newest first."""
-    total = int(
-        (
-            await session.execute(
-                select(func.count()).select_from(Task).where(Task.created_by == current_user.id),
-            )
-        ).scalar_one()
-    )
+    """List tasks created by the current user with optional filters and cursor pagination."""
+    filters: list[Any] = [Task.created_by == current_user.id]
+    if repository_id is not None:
+        filters.append(Task.repository_id == repository_id)
+    if q is not None and q.strip():
+        filters.append(Task.issue_title.ilike(f"%{q.strip()}%"))
 
-    rows = (
-        (
-            await session.execute(
-                select(Task)
-                .where(Task.created_by == current_user.id)
-                .order_by(Task.created_at.desc(), Task.id.desc())
-                .limit(limit)
-                .offset(offset),
+    if status_group == "waiting_for_me":
+        filters.append(
+            or_(
+                Task.status.in_(
+                    (TaskStatus.AWAITING_PLAN_APPROVAL, TaskStatus.AWAITING_HUMAN_REVIEW)
+                ),
+                and_(
+                    Task.status == TaskStatus.CREATING_PR,
+                    Task.current_stage == "pr_retry_available",
+                ),
             )
         )
-        .scalars()
-        .all()
+    elif status_group == "running":
+        filters.append(
+            or_(
+                Task.status.in_(
+                    (
+                        TaskStatus.CREATED,
+                        TaskStatus.QUEUED,
+                        TaskStatus.ANALYZING,
+                        TaskStatus.PLANNING_APPROVED,
+                        TaskStatus.CODING,
+                        TaskStatus.TESTING,
+                        TaskStatus.REVIEWING,
+                    )
+                ),
+                and_(
+                    Task.status == TaskStatus.CREATING_PR,
+                    or_(
+                        Task.current_stage.is_(None),
+                        Task.current_stage != "pr_retry_available",
+                    ),
+                ),
+            )
+        )
+    elif status_group == "finished":
+        filters.append(Task.status.in_((TaskStatus.COMPLETED, TaskStatus.CANCELLED)))
+    elif status_group == "failed":
+        filters.append(Task.status == TaskStatus.FAILED)
+
+    total = int(
+        (await session.execute(select(func.count()).select_from(Task).where(*filters))).scalar_one()
     )
+
+    page_filters = list(filters)
+    if cursor is not None:
+        cursor_ts, cursor_id = _decode_task_cursor(cursor)
+        page_filters.append(
+            or_(
+                Task.created_at < cursor_ts,
+                and_(Task.created_at == cursor_ts, Task.id < cursor_id),
+            )
+        )
+
+    stmt = (
+        select(Task)
+        .where(*page_filters)
+        .order_by(Task.created_at.desc(), Task.id.desc())
+        .limit(limit + 1 if cursor is not None else limit)
+        .offset(0 if cursor is not None else offset)
+    )
+    fetched = list((await session.execute(stmt)).scalars().all())
+    has_more = cursor is not None and len(fetched) > limit
+    rows = fetched[:limit]
+    next_cursor = (
+        _encode_task_cursor(rows[-1].created_at, rows[-1].id)
+        if rows and (has_more or (cursor is None and offset + len(rows) < total))
+        else None
+    )
+
     summaries, coding_summaries, verification_summaries = await _load_run_summaries(
         session, [row.id for row in rows]
     )
@@ -818,7 +903,8 @@ async def list_tasks(
         ],
         total=total,
         limit=limit,
-        offset=offset,
+        offset=0 if cursor is not None else offset,
+        next_cursor=next_cursor,
     )
 
 
@@ -891,34 +977,33 @@ async def list_task_events(
     task_id: UUID,
     current_user: CurrentUser,
     session: DbSession,
-    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    after_seq: Annotated[int | None, Query(ge=0)] = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> PaginatedResponse[EventRead]:
     """Return chronological agent events for a task owned by the current user."""
     await _get_owned_task(session, task_id, current_user.id)
 
-    total_stmt = (
-        select(func.count())
-        .select_from(AgentEvent)
-        .join(TaskRun, AgentEvent.run_id == TaskRun.id)
-        .where(TaskRun.task_id == task_id)
-    )
+    filters = [AgentEvent.task_id == task_id]
+    if after_seq is not None:
+        filters.append(AgentEvent.seq > after_seq)
+
+    total_stmt = select(func.count()).select_from(AgentEvent).where(*filters)
     total = int((await session.execute(total_stmt)).scalar_one())
 
     events_stmt = (
         select(AgentEvent)
-        .join(TaskRun, AgentEvent.run_id == TaskRun.id)
-        .where(TaskRun.task_id == task_id)
-        .order_by(AgentEvent.created_at.asc(), AgentEvent.id.asc())
+        .where(*filters)
+        .order_by(AgentEvent.seq.asc())
         .limit(limit)
-        .offset(offset)
+        .offset(0 if after_seq is not None else offset)
     )
     rows = (await session.execute(events_stmt)).scalars().all()
     return PaginatedResponse[EventRead](
         items=[EventRead.model_validate(row) for row in rows],
         total=total,
         limit=limit,
-        offset=offset,
+        offset=0 if after_seq is not None else offset,
     )
 
 
@@ -1291,6 +1376,7 @@ async def decide_task_plan(
     current_user: CurrentUser,
     session: DbSession,
     task_enqueuer: TaskEnqueuerDep,
+    redis: RedisClient,
 ) -> PlanDecisionResponse:
     """Atomically record a single human plan decision and enqueue checkpoint resumption."""
     task = await _get_owned_task(session, task_id, current_user.id)
@@ -1499,6 +1585,7 @@ async def decide_task_plan(
         )
     )
     await session.commit()
+    await publish_stream_wakeup(redis, task_id=task.id, user_id=current_user.id)
 
     try:
         await task_enqueuer.enqueue_resume(updated_approval.run_id, updated_approval.id)
@@ -1827,6 +1914,7 @@ async def decide_final_review(
     current_user: CurrentUser,
     session: DbSession,
     task_enqueuer: TaskEnqueuerDep,
+    redis: RedisClient,
 ) -> FinalReviewDecisionResponse:
     """Atomically record a human final-review decision and enqueue PR publishing."""
     task = await _get_owned_task(session, task_id, current_user.id)
@@ -1957,6 +2045,7 @@ async def decide_final_review(
             )
         )
         await session.commit()
+        await publish_stream_wakeup(redis, task_id=task.id, user_id=current_user.id)
         return FinalReviewDecisionResponse(
             approval_id=None,
             task_id=task.id,
@@ -2102,6 +2191,7 @@ async def decide_final_review(
         )
     )
     await session.commit()
+    await publish_stream_wakeup(redis, task_id=task.id, user_id=current_user.id)
 
     try:
         await task_enqueuer.enqueue_resume(updated_approval.run_id, updated_approval.id)
@@ -2181,6 +2271,7 @@ async def refresh_task_pull_request(
     current_user: CurrentUser,
     session: DbSession,
     github_client: OptionalGitHubAppClient,
+    redis: RedisClient,
 ) -> PullRequestRead:
     """Re-read tracked PR state from GitHub using read-only installation access."""
     await _get_owned_task(session, task_id, current_user.id)
@@ -2250,6 +2341,7 @@ async def refresh_task_pull_request(
     )
     await session.commit()
     await session.refresh(pr_row)
+    await publish_stream_wakeup(redis, task_id=task_id, user_id=current_user.id)
 
     behind_by = await _compute_base_behind_by(session, github_client, pr_row)
     return PullRequestRead.model_validate(pr_row).model_copy(update={"base_behind_by": behind_by})
@@ -2261,6 +2353,7 @@ async def retry_task_pull_request(
     current_user: CurrentUser,
     session: DbSession,
     task_enqueuer: TaskEnqueuerDep,
+    redis: RedisClient,
 ) -> PullRequestRetryResponse:
     """Re-enqueue a parked PR publish attempt, or return the existing PR if completed."""
     task = await _get_owned_task(session, task_id, current_user.id)
@@ -2325,6 +2418,7 @@ async def retry_task_pull_request(
         )
     )
     await session.commit()
+    await publish_stream_wakeup(redis, task_id=task.id, user_id=current_user.id)
 
     enqueued = True
     try:

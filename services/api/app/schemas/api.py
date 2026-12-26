@@ -1,13 +1,22 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
-from pydantic import AliasChoices, AnyHttpUrl, BaseModel, ConfigDict, EmailStr, Field
+from pydantic import (
+    AliasChoices,
+    AnyHttpUrl,
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    EmailStr,
+    Field,
+)
 from shared_schemas import (
     CodeDiffArtifactMetadata,
     CodeDiffFileStat,
+    FailureReason,
     ImplementationPlan,
     InvestigationReport,
     PlanValidationResult,
@@ -21,12 +30,13 @@ from app.models.enums import TaskStatus
 
 
 class PaginatedResponse[T](BaseModel):
-    """Standard limit/offset paginated list wrapper."""
+    """Standard limit/offset or cursor paginated list wrapper."""
 
     items: list[T]
     total: int
     limit: int
     offset: int
+    next_cursor: str | None = None
 
 
 class UserRead(BaseModel):
@@ -205,9 +215,10 @@ class TaskRead(BaseModel):
     issue_url: str | None = None
     status: TaskStatus
     current_stage: str | None
-    failure_reason: str | None
+    failure_reason: FailureReason | None
     created_by: UUID
     idempotency_key: str
+    is_demo: Annotated[bool, BeforeValidator(lambda v: False if v is None else v)] = False
     created_at: datetime
     updated_at: datetime
     run_summary: TaskRunSummary | None = None
@@ -221,7 +232,9 @@ class EventRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: UUID
+    task_id: UUID
     run_id: UUID
+    seq: int
     agent: str
     event_type: str
     payload: dict[str, Any]
@@ -430,7 +443,7 @@ class PullRequestRead(BaseModel):
     pr_url: str | None = None
     pr_state: str | None = None
     publish_state: str
-    failure_reason: str | None = None
+    failure_reason: FailureReason | None = None
     last_error: str | None = None
     attempts: int
     head_modified_externally: bool

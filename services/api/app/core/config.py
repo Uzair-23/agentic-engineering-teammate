@@ -122,6 +122,71 @@ class Settings(BaseSettings):
         default_factory=lambda: ["python"],
     )
 
+    # SSE & Event Streaming
+    SSE_HEARTBEAT_SECONDS: int = Field(default=15, ge=1, le=120)
+    SSE_MAX_STREAM_SECONDS: int = Field(default=1800, ge=1, le=86400)
+    SSE_MAX_CONCURRENT_STREAMS_PER_USER: int = Field(default=5, ge=1, le=50)
+    SSE_OVERLAP_WINDOW_SIZE: int = Field(default=10, ge=1, le=200)
+    EVENT_DATA_MAX_BYTES: int = Field(default=4096, ge=512, le=65536)
+
+    # LLM Pricing & Limit Visibility (read-only estimates for API usage endpoints)
+    LLM_PRIMARY_MODEL: str = "openai/gpt-oss-120b"
+    LLM_PRIMARY_RPM: int = Field(default=30, ge=1)
+    LLM_PRIMARY_RPD: int = Field(default=1000, ge=1)
+    LLM_PRIMARY_TPM: int = Field(default=8000, ge=1)
+    LLM_PRIMARY_TPD: int = Field(default=200000, ge=1)
+    LLM_FALLBACK_MODEL: Annotated[str | None, BeforeValidator(_empty_str_to_none)] = None
+    LLM_FALLBACK_ENABLED: bool = False
+    LLM_FALLBACK_RPM: int = Field(default=30, ge=1)
+    LLM_FALLBACK_RPD: int = Field(default=1000, ge=1)
+    LLM_FALLBACK_TPM: int = Field(default=8000, ge=1)
+    LLM_FALLBACK_TPD: int = Field(default=200000, ge=1)
+    LLM_PRICE_TABLE: Annotated[dict[str, dict[str, float]], NoDecode] = Field(
+        default_factory=dict,
+    )
+
+    @field_validator("LLM_PRICE_TABLE", mode="before")
+    @classmethod
+    def _parse_llm_price_table(cls, value: Any) -> dict[str, dict[str, float]]:
+        if value is None:
+            return {}
+        if isinstance(value, str):
+            stripped = value.strip()
+            if not stripped:
+                return {}
+            try:
+                decoded = json.loads(stripped)
+            except json.JSONDecodeError as exc:
+                raise ValueError("LLM_PRICE_TABLE must be valid JSON") from exc
+        elif isinstance(value, dict):
+            decoded = value
+        else:
+            raise ValueError("LLM_PRICE_TABLE must be a JSON object mapping model to prices")
+
+        if not isinstance(decoded, dict):
+            raise ValueError("LLM_PRICE_TABLE must be a JSON object")
+
+        validated: dict[str, dict[str, float]] = {}
+        for model_id, entry in decoded.items():
+            if not isinstance(model_id, str) or not model_id.strip():
+                raise ValueError("LLM_PRICE_TABLE keys must be non-empty model names")
+            if not isinstance(entry, dict):
+                raise ValueError(f"LLM_PRICE_TABLE[{model_id!r}] must be an object")
+            inp = entry.get("input_per_mtok")
+            out = entry.get("output_per_mtok")
+            if not isinstance(inp, (int, float)) or not isinstance(out, (int, float)):
+                raise ValueError(
+                    f"LLM_PRICE_TABLE[{model_id!r}] must include numeric "
+                    "input_per_mtok and output_per_mtok"
+                )
+            if inp < 0 or out < 0:
+                raise ValueError(f"LLM_PRICE_TABLE[{model_id!r}] prices must be non-negative")
+            validated[model_id.strip()] = {
+                "input_per_mtok": float(inp),
+                "output_per_mtok": float(out),
+            }
+        return validated
+
     @field_validator("SUPPORTED_LANGUAGES", mode="before")
     @classmethod
     def _parse_supported_languages(cls, value: Any) -> list[str]:

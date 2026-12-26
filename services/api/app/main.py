@@ -75,7 +75,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
-        expose_headers=["X-Request-ID"],
+        expose_headers=["X-Request-ID", "Last-Event-ID"],
     )
     app.add_middleware(RequestIdMiddleware)
 

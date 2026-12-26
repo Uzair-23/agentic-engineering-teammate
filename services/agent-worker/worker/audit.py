@@ -1,10 +1,16 @@
 from __future__ import annotations
 
+import json
 from typing import Any
 from uuid import UUID
 
-from app.models import AgentEvent, ToolExecution
+import structlog
+from app.models import AgentEvent, Task, TaskRun, ToolExecution
+from redis.asyncio import Redis
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+_LOGGER = structlog.get_logger("worker.audit")
 
 _SAFE_LLM_EVENT_KEYS: tuple[str, ...] = (
     "task_id",
@@ -27,8 +33,67 @@ _SAFE_LLM_EVENT_KEYS: tuple[str, ...] = (
 class AuditRecorder:
     """Persists AgentEvent and ToolExecution rows for worker activity."""
 
-    def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
+    def __init__(
+        self,
+        session_factory: async_sessionmaker[AsyncSession],
+        *,
+        redis_client: Redis | None = None,
+    ) -> None:
         self._session_factory = session_factory
+        self._redis_client = redis_client
+        self._run_meta_cache: dict[UUID, tuple[UUID, UUID | None]] = {}
+
+    async def _resolve_run_meta(
+        self,
+        session: AsyncSession,
+        run_id: UUID,
+    ) -> tuple[UUID, UUID | None] | None:
+        cached = self._run_meta_cache.get(run_id)
+        if cached is not None:
+            return cached
+        try:
+            row = (
+                await session.execute(
+                    select(TaskRun.task_id, Task.created_by)
+                    .join(Task, TaskRun.task_id == Task.id)
+                    .where(TaskRun.id == run_id)
+                )
+            ).first()
+        except Exception:
+            return None
+        if row is None:
+            return None
+        if hasattr(row, "task_id"):
+            meta: tuple[UUID, UUID | None] = (row.task_id, None)
+        else:
+            meta = (row[0], row[1])
+        self._run_meta_cache[run_id] = meta
+        return meta
+
+    async def _publish_wakeup(
+        self,
+        *,
+        task_id: UUID,
+        user_id: UUID | None,
+        seq: int | None,
+        event_type: str,
+    ) -> None:
+        if self._redis_client is None:
+            return
+        message = json.dumps(
+            {"task_id": str(task_id), "seq": seq, "type": event_type},
+            separators=(",", ":"),
+        )
+        try:
+            await self._redis_client.publish(f"stream:task:{task_id}", message)
+            if user_id is not None:
+                await self._redis_client.publish(f"stream:user:{user_id}", message)
+        except Exception as exc:
+            _LOGGER.warning(
+                "worker_stream_wakeup_publish_failed",
+                task_id=str(task_id),
+                error=str(exc),
+            )
 
     async def record_event(
         self,
@@ -38,16 +103,28 @@ class AuditRecorder:
         event_type: str,
         payload: dict[str, Any],
     ) -> None:
+        meta: tuple[UUID, UUID | None] | None = None
+        event_seq: int | None = None
         async with self._session_factory() as session:
-            session.add(
-                AgentEvent(
-                    run_id=run_id,
-                    agent=agent,
-                    event_type=event_type,
-                    payload=payload,
-                )
+            meta = await self._resolve_run_meta(session, run_id)
+            event = AgentEvent(
+                run_id=run_id,
+                agent=agent,
+                event_type=event_type,
+                payload=payload,
+                **({"task_id": meta[0]} if meta is not None else {}),
             )
+            session.add(event)
             await session.commit()
+            event_seq = getattr(event, "seq", None)
+
+        if meta is not None:
+            await self._publish_wakeup(
+                task_id=meta[0],
+                user_id=meta[1],
+                seq=event_seq,
+                event_type=event_type,
+            )
 
     async def record_node_transition(
         self,

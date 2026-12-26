@@ -10,6 +10,7 @@ from sqlalchemy import (
     CheckConstraint,
     DateTime,
     ForeignKey,
+    Identity,
     Index,
     Integer,
     String,
@@ -186,6 +187,13 @@ class Repository(TimestampMixin, Base):
         server_default=text("true"),
         nullable=False,
     )
+    is_demo: Mapped[bool] = mapped_column(
+        Boolean,
+        default=False,
+        server_default=text("false"),
+        index=True,
+        nullable=False,
+    )
     synced_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True),
         nullable=True,
@@ -244,6 +252,13 @@ class Task(TimestampMixin, Base):
         nullable=False,
     )
     idempotency_key: Mapped[str] = mapped_column(String(255), nullable=False)
+    is_demo: Mapped[bool] = mapped_column(
+        Boolean,
+        default=False,
+        server_default=text("false"),
+        index=True,
+        nullable=False,
+    )
 
     repository: Mapped[Repository] = relationship(back_populates="tasks")
     creator: Mapped[User] = relationship(back_populates="created_tasks")
@@ -324,16 +339,27 @@ class AgentEvent(CreatedAtMixin, Base):
     """Durable timeline event emitted during a task run."""
 
     __tablename__ = "agent_events"
+    __table_args__ = (Index("ix_agent_events_task_id_seq", "task_id", "seq"),)
 
     id: Mapped[uuid.UUID] = mapped_column(
         PG_UUID(as_uuid=True),
         primary_key=True,
         default=uuid.uuid4,
     )
+    task_id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("tasks.id", ondelete="CASCADE"),
+        nullable=False,
+    )
     run_id: Mapped[uuid.UUID] = mapped_column(
         PG_UUID(as_uuid=True),
         ForeignKey("task_runs.id", ondelete="CASCADE"),
         index=True,
+        nullable=False,
+    )
+    seq: Mapped[int] = mapped_column(
+        BigInteger,
+        Identity(always=False),
         nullable=False,
     )
     agent: Mapped[str] = mapped_column(String(100), nullable=False)

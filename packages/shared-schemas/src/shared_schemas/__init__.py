@@ -20,6 +20,18 @@ from shared_schemas.command_policy import (
     is_allowed_command,
     validate_allowed_command,
 )
+from shared_schemas.events import (
+    EVENT_DATA_MAX_BYTES,
+    EventEnvelope,
+    sanitize_event_data,
+)
+from shared_schemas.failures import (
+    FAILURE_REASON_CATALOG,
+    FailureReason,
+    FailureReasonInfo,
+    WhoCanAct,
+    get_failure_reason_catalog,
+)
 from shared_schemas.investigation import (
     CodeEvidence,
     InvestigationFact,
@@ -88,7 +100,12 @@ __all__ = [
     "DeterministicPreChecks",
     "EditOperation",
     "EnvironmentFailureKind",
+    "EVENT_DATA_MAX_BYTES",
+    "EventEnvelope",
+    "FAILURE_REASON_CATALOG",
     "FailureOrigin",
+    "FailureReason",
+    "FailureReasonInfo",
     "FileEdit",
     "GeneratedEditsBatch",
     "ImplementationPlan",
@@ -128,13 +145,16 @@ __all__ = [
     "UnrelatedChange",
     "VerificationOutcome",
     "VerificationResult",
+    "WhoCanAct",
     "build_pr_body",
     "build_pr_title",
     "compute_canonical_hash",
     "compute_plan_hash",
     "ensure_allowed_command",
     "fence_untrusted_block",
+    "get_failure_reason_catalog",
     "is_allowed_command",
+    "sanitize_event_data",
     "sanitize_untrusted_text",
     "validate_allowed_command",
     "verify_pr_claims",
