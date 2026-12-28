@@ -327,6 +327,13 @@ def build_testing_nodes(
         scope = _scope_for_selected(selected)
         cache_key = compute_test_set_cache_key(base_sha=base_sha, scope=scope, mode="relevant")
         cached = await load_cached_baseline(ctx, cache_key=cache_key)
+        await ctx.audit.record_tool_execution(
+            ctx.run_id,
+            tool_name="baseline_cache_lookup",
+            input_summary={"cache_key": cache_key, "cache_hit": cached is not None},
+            status="succeeded",
+            duration_ms=0,
+        )
         if cached is not None:
             art_id, all_ids = await _persist_test_run(
                 cached, existing_ids=list(state.get("test_run_artifact_ids") or [])

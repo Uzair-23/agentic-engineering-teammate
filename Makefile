@@ -1,4 +1,5 @@
 .PHONY: up down logs migrate seed smee eval eval-plan eval-code eval-verify eval-e2e \
+	eval-lite eval-smoke eval-full eval-label eval-report \
 	lint lint-api lint-worker lint-eval lint-github-client lint-repo-tools lint-sandbox-worker lint-shared-schemas lint-web \
 	format-api format-worker format-eval format-github-client format-repo-tools format-sandbox-worker format-shared-schemas \
 	typecheck typecheck-api typecheck-worker typecheck-eval typecheck-github-client typecheck-repo-tools typecheck-sandbox-worker typecheck-shared-schemas typecheck-web \
@@ -103,7 +104,7 @@ test-worker:
 	cd services/agent-worker && uv run pytest -v
 
 test-eval:
-	cd services/agent-worker && uv run pytest -v ../../evaluation/investigation/tests ../../evaluation/dataset/tests ../../evaluation/tools/tests
+	cd services/agent-worker && uv run pytest -v ../../evaluation/investigation/tests ../../evaluation/dataset/tests ../../evaluation/tools/tests ../../evaluation/tests
 
 test-github-client:
 	cd packages/github-client && uv run pytest -v
@@ -139,6 +140,21 @@ eval-verify:
 
 eval-e2e:
 	cd services/agent-worker && uv run python ../../evaluation/investigation/run_eval.py --stage e2e $(EVAL_ARGS)
+
+eval-lite:
+	cd services/agent-worker && uv run python -m evaluation.run --suite lite $(EVAL_ARGS)
+
+eval-smoke:
+	cd services/agent-worker && uv run python -m evaluation.run --suite smoke $(EVAL_ARGS)
+
+eval-full:
+	cd services/agent-worker && uv run python -m evaluation.run --suite full $(EVAL_ARGS)
+
+eval-label:
+	cd services/agent-worker && uv run python -m evaluation.label $(EVAL_ARGS)
+
+eval-report:
+	cd services/agent-worker && uv run python -m evaluation.report $(EVAL_ARGS)
 
 build-web:
 	cd apps/web && npm run build

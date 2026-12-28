@@ -6,8 +6,8 @@
       "operation": "modify",
       "replacements": [
         {
-          "old_text": "    if cleaned.endswith(\"%\"):\n        # Bug: strips '%' without dividing by 100.\n        value = Decimal(cleaned[:-1].strip())",
-          "new_text": "    if cleaned.endswith(\"%\"):\n        value = Decimal(cleaned[:-1].strip()) / Decimal(\"100\")"
+          "old_text": "    # Bug: strips '%' without dividing by 100.\n    value = Decimal(cleaned[:-1].strip()) if cleaned.endswith(\"%\") else Decimal(cleaned)",
+          "new_text": "    value = (\n        Decimal(cleaned[:-1].strip()) / Decimal(\"100\")\n        if cleaned.endswith(\"%\")\n        else Decimal(cleaned)\n    )"
         }
       ]
     }

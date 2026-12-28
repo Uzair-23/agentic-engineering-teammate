@@ -77,6 +77,7 @@ class DatasetCase(_StrictDatasetModel):
     id: str = Field(min_length=1, pattern=r"^[a-z0-9][a-z0-9-]*$")
     category: CaseCategory
     repo_key: str = Field(min_length=1, pattern=r"^[a-z0-9][a-z0-9-]*$")
+    suite: Literal["lite"] | None = None
     issue: IssueSpec
     expected_behavior: ExpectedBehavior
     expected_outcome: ExpectedOutcome

@@ -56,7 +56,8 @@ def _base_manifest_dict() -> dict[str, Any]:
 def test_real_dataset_passes_strict_schema_and_tree_checks() -> None:
     dataset_dir = _REPO_ROOT / "evaluation" / "dataset"
     manifest = load_and_validate_dataset(dataset_dir)
-    assert len(manifest.cases) == 36
+    assert len(manifest.cases) == 16
+    assert sum(1 for c in manifest.cases if c.suite == "lite") == 10
     assert set(manifest.repos.keys()) == {"ledgercalc", "docparse", "tasksched", "tinycalc-js"}
 
 

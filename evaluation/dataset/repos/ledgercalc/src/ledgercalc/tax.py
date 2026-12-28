@@ -14,11 +14,8 @@ def parse_tax_rate(raw: str) -> Decimal:
     cleaned = raw.strip()
     if not cleaned:
         raise ValueError("tax rate cannot be empty")
-    if cleaned.endswith("%"):
-        # Bug: strips '%' without dividing by 100.
-        value = Decimal(cleaned[:-1].strip())
-    else:
-        value = Decimal(cleaned)
+    # Bug: strips '%' without dividing by 100.
+    value = Decimal(cleaned[:-1].strip()) if cleaned.endswith("%") else Decimal(cleaned)
     if value < Decimal("0"):
         raise ValueError("tax rate must be non-negative")
     return value

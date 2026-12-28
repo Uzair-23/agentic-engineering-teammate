@@ -142,10 +142,13 @@ async def _run_tracked_tool[T](
     try:
         result = fn()
         duration_ms = int((time.perf_counter() - started) * 1000)
+        summary = dict(input_summary)
+        if hasattr(result, "cache_hit"):
+            summary["cache_hit"] = bool(result.cache_hit)
         await ctx.audit.record_tool_execution(
             ctx.run_id,
             tool_name=tool_name,
-            input_summary=input_summary,
+            input_summary=summary,
             status="succeeded",
             duration_ms=duration_ms,
         )
