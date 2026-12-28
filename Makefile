@@ -103,7 +103,7 @@ test-worker:
 	cd services/agent-worker && uv run pytest -v
 
 test-eval:
-	cd services/agent-worker && uv run pytest -v ../../evaluation/investigation/tests
+	cd services/agent-worker && uv run pytest -v ../../evaluation/investigation/tests ../../evaluation/dataset/tests ../../evaluation/tools/tests
 
 test-github-client:
 	cd packages/github-client && uv run pytest -v

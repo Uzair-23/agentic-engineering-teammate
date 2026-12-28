@@ -74,7 +74,7 @@ pgdata/
 # Sandbox workspaces, cloned repos, run logs, stored artifacts
 workspaces/
 sandbox-workspaces/
-repos/
+/repos/
 artifacts/
 run-logs/
 *.log
@@ -92,6 +92,7 @@ tmp/
 # Evaluation outputs (keep the dataset, ignore generated results)
 eval-results/
 evaluation-output/
+evaluation/eval_repos.local.json
 
 # ============================================================
 # Editors, IDEs, AI tools
