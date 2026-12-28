@@ -11,6 +11,12 @@ from typing import Any
 import structlog
 
 from core.config import WorkerSettings
+from core.metrics import (
+    LLM_CALL_DURATION_SECONDS,
+    LLM_CALLS_TOTAL,
+    LLM_RATE_LIMIT_WAIT_SECONDS_TOTAL,
+    LLM_TOKENS_TOTAL,
+)
 from llm.base import LLMProvider, LLMRequest, LLMResponse
 from llm.budget import TaskTokenBudget, estimate_input_tokens
 from llm.errors import (
@@ -222,6 +228,12 @@ class LLMRouter:
         limit_kind: str,
         wait_seconds: float,
     ) -> None:
+        LLM_RATE_LIMIT_WAIT_SECONDS_TOTAL.inc(
+            max(0.0, wait_seconds),
+            provider=rate_config.provider,
+            model=rate_config.model,
+            limit_kind=limit_kind,
+        )
         if self._on_rate_limit_wait is None:
             return
         payload: dict[str, Any] = {
@@ -436,6 +448,42 @@ class LLMRouter:
                 fallback_used=fallback_used,
                 outcome=outcome,
             )
+            LLM_CALLS_TOTAL.inc(
+                provider=active_provider,
+                model=active_model,
+                node=request.node,
+                outcome=outcome,
+            )
+            LLM_CALL_DURATION_SECONDS.observe(
+                max(0.0, latency_ms / 1000.0),
+                provider=active_provider,
+                model=active_model,
+                node=request.node,
+            )
+            if stats.input_tokens:
+                LLM_TOKENS_TOTAL.inc(
+                    float(stats.input_tokens),
+                    provider=active_provider,
+                    model=active_model,
+                    node=request.node,
+                    kind="input",
+                )
+            if stats.output_tokens:
+                LLM_TOKENS_TOTAL.inc(
+                    float(stats.output_tokens),
+                    provider=active_provider,
+                    model=active_model,
+                    node=request.node,
+                    kind="output",
+                )
+            if stats.reasoning_tokens:
+                LLM_TOKENS_TOTAL.inc(
+                    float(stats.reasoning_tokens),
+                    provider=active_provider,
+                    model=active_model,
+                    node=request.node,
+                    kind="reasoning",
+                )
             await self._emit_llm_call(
                 {
                     "task_id": request.task_id,

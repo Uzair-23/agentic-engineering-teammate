@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 
 from celery import Celery
+from celery.signals import worker_ready
 
 
 def build_celery_app(broker_url: str | None = None) -> Celery:
@@ -27,10 +28,33 @@ def build_celery_app(broker_url: str | None = None) -> Celery:
             "sweep-approvals-every-minute": {
                 "task": "agent_worker.sweep_approvals",
                 "schedule": 60.0,
-            }
+            },
+            "sweep-stuck-runs-every-minute": {
+                "task": "agent_worker.sweep_stuck_runs",
+                "schedule": float(os.environ.get("STUCK_SWEEP_INTERVAL_SECONDS", "60.0")),
+            },
         },
     )
     return app
 
 
 celery_app = build_celery_app()
+
+
+@worker_ready.connect  # type: ignore[untyped-decorator]
+def _start_metrics_on_worker_ready(**_kwargs: object) -> None:
+    from core.config import load_worker_settings
+    from core.metrics import start_worker_metrics_server
+
+    try:
+        settings = load_worker_settings()
+    except Exception:
+        return
+    token = (
+        settings.METRICS_TOKEN.get_secret_value() if settings.METRICS_TOKEN is not None else None
+    )
+    start_worker_metrics_server(
+        host=settings.WORKER_METRICS_HOST,
+        port=settings.WORKER_METRICS_PORT,
+        metrics_token=token,
+    )

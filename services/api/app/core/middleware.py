@@ -9,6 +9,12 @@ import structlog
 from starlette.datastructures import MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from app.core.metrics import (
+    HTTP_REQUEST_DURATION_SECONDS,
+    HTTP_REQUESTS_TOTAL,
+    normalize_http_path,
+)
+
 _SAFE_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _LOGGER = structlog.stdlib.get_logger("app.http")
 
@@ -57,7 +63,22 @@ class RequestIdMiddleware:
         try:
             await self.app(scope, receive, send_with_request_id)
         finally:
-            duration_ms = round((time.perf_counter() - started_at) * 1000.0, 2)
+            duration_s = max(0.0, time.perf_counter() - started_at)
+            duration_ms = round(duration_s * 1000.0, 2)
+            method = str(scope.get("method") or "UNKNOWN")
+            raw_path = str(scope.get("path") or "/")
+            if raw_path != "/metrics":
+                norm_path = normalize_http_path(raw_path)
+                HTTP_REQUESTS_TOTAL.inc(
+                    method=method,
+                    path=norm_path,
+                    status_code=str(status_code),
+                )
+                HTTP_REQUEST_DURATION_SECONDS.observe(
+                    duration_s,
+                    method=method,
+                    path=norm_path,
+                )
             _LOGGER.info(
                 "http_request",
                 method=scope.get("method"),

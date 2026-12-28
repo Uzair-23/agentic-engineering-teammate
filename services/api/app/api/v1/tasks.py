@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import math
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Literal, NoReturn, cast
 from uuid import UUID
 
@@ -36,7 +37,7 @@ from shared_schemas import (
     build_pr_title,
     compute_canonical_hash,
 )
-from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy import and_, func, or_, select, text, update
 from sqlalchemy.exc import IntegrityError
 
 from app.api.deps import (
@@ -274,6 +275,13 @@ async def create_task(
         response.status_code = status.HTTP_200_OK
         return TaskRead.model_validate(existing)
 
+    if not settings.NEW_TASKS_ENABLED:
+        _typed_error(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "new_tasks_disabled",
+            "New task creation is temporarily paused for maintenance.",
+        )
+
     repo_row = (
         await session.execute(
             select(Repository, GitHubInstallation)
@@ -346,6 +354,101 @@ async def create_task(
 
     try:
         async with session.begin_nested():
+            bind = getattr(session, "bind", None)
+            if bind is not None and bind.dialect.name == "postgresql":
+                for lock_scope in (f"user:{current_user.id}", f"repo:{repository.id}"):
+                    lock_key = int.from_bytes(
+                        hashlib.sha256(lock_scope.encode("utf-8")).digest()[:8],
+                        "big",
+                        signed=True,
+                    )
+                    await session.execute(
+                        text("SELECT pg_advisory_xact_lock(:key)"),
+                        {"key": lock_key},
+                    )
+
+            active_statuses = (
+                TaskStatus.CREATED,
+                TaskStatus.QUEUED,
+                TaskStatus.ANALYZING,
+                TaskStatus.AWAITING_PLAN_APPROVAL,
+                TaskStatus.PLANNING_APPROVED,
+                TaskStatus.CODING,
+                TaskStatus.TESTING,
+                TaskStatus.REVIEWING,
+                TaskStatus.AWAITING_HUMAN_REVIEW,
+                TaskStatus.CREATING_PR,
+            )
+            user_active_count = int(
+                (
+                    await session.execute(
+                        select(func.count(Task.id)).where(
+                            Task.created_by == current_user.id,
+                            Task.status.in_(active_statuses),
+                        )
+                    )
+                ).scalar_one_or_none()
+                or 0
+            )
+            if user_active_count >= settings.MAX_ACTIVE_TASKS_PER_USER:
+                _typed_error(
+                    status.HTTP_429_TOO_MANY_REQUESTS,
+                    "user_concurrency_limit_exceeded",
+                    f"Active task limit reached ({settings.MAX_ACTIVE_TASKS_PER_USER} "
+                    "concurrent tasks per user).",
+                )
+
+            repo_active_count = int(
+                (
+                    await session.execute(
+                        select(func.count(Task.id)).where(
+                            Task.repository_id == repository.id,
+                            Task.status.in_(active_statuses),
+                        )
+                    )
+                ).scalar_one_or_none()
+                or 0
+            )
+            if repo_active_count >= settings.MAX_ACTIVE_TASKS_PER_REPOSITORY:
+                _typed_error(
+                    status.HTTP_429_TOO_MANY_REQUESTS,
+                    "repo_concurrency_limit_exceeded",
+                    f"Active task limit reached for this repository "
+                    f"({settings.MAX_ACTIVE_TASKS_PER_REPOSITORY} concurrent task per repository).",
+                )
+
+            if settings.USER_DAILY_TOKEN_LIMIT is not None:
+                cutoff = datetime.now(UTC) - timedelta(hours=24)
+                llm_events = (
+                    (
+                        await session.execute(
+                            select(AgentEvent)
+                            .join(TaskRun, AgentEvent.run_id == TaskRun.id)
+                            .join(Task, TaskRun.task_id == Task.id)
+                            .where(
+                                Task.created_by == current_user.id,
+                                AgentEvent.event_type == "llm_call",
+                                AgentEvent.created_at >= cutoff,
+                            )
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                tokens_24h = sum(
+                    _coerce_int(
+                        (ev.payload if isinstance(ev.payload, dict) else {}).get("total_tokens")
+                    )
+                    for ev in llm_events
+                )
+                if tokens_24h >= settings.USER_DAILY_TOKEN_LIMIT:
+                    _typed_error(
+                        status.HTTP_429_TOO_MANY_REQUESTS,
+                        "user_daily_token_limit_exceeded",
+                        f"Daily token quota exceeded ({tokens_24h}/"
+                        f"{settings.USER_DAILY_TOKEN_LIMIT} tokens used in the last 24h).",
+                    )
+
             session.add(task)
             await session.flush()
 

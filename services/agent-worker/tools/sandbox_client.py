@@ -17,6 +17,8 @@ from shared_schemas.coding import FileEdit
 from shared_schemas.command_policy import CommandPolicyError, ensure_allowed_command
 from shared_schemas.testing import TestCounts, TestFailure
 
+from core.metrics import SANDBOX_DURATION_SECONDS, SANDBOX_OPERATIONS_TOTAL
+
 if TYPE_CHECKING:
     from worker.audit import AuditRecorder
 
@@ -396,27 +398,53 @@ class SandboxClient:
         name: str,
         base_sha: str,
     ) -> SandboxMetadata:
-        data = await self._request(
-            "POST",
-            "/v1/sandboxes",
-            json_body={
-                "run_id": run_id,
-                "task_id": task_id,
-                "installation_id": installation_id,
-                "owner": owner,
-                "name": name,
-                "base_sha": base_sha,
-            },
-        )
-        return SandboxMetadata.model_validate(data)
+        started = time.perf_counter()
+        outcome = "success"
+        try:
+            data = await self._request(
+                "POST",
+                "/v1/sandboxes",
+                json_body={
+                    "run_id": run_id,
+                    "task_id": task_id,
+                    "installation_id": installation_id,
+                    "owner": owner,
+                    "name": name,
+                    "base_sha": base_sha,
+                },
+            )
+            return SandboxMetadata.model_validate(data)
+        except Exception:
+            outcome = "error"
+            raise
+        finally:
+            SANDBOX_OPERATIONS_TOTAL.inc(operation="create", outcome=outcome)
+            SANDBOX_DURATION_SECONDS.observe(
+                max(0.0, time.perf_counter() - started),
+                operation="create",
+                outcome=outcome,
+            )
 
     async def get_sandbox(self, run_id: str) -> SandboxMetadata:
         data = await self._request("GET", f"/v1/sandboxes/{run_id}")
         return SandboxMetadata.model_validate(data)
 
     async def destroy_sandbox(self, run_id: str) -> bool:
-        data = await self._request("DELETE", f"/v1/sandboxes/{run_id}")
-        return bool(data.get("destroyed", True))
+        started = time.perf_counter()
+        outcome = "success"
+        try:
+            data = await self._request("DELETE", f"/v1/sandboxes/{run_id}")
+            return bool(data.get("destroyed", True))
+        except Exception:
+            outcome = "error"
+            raise
+        finally:
+            SANDBOX_OPERATIONS_TOTAL.inc(operation="destroy", outcome=outcome)
+            SANDBOX_DURATION_SECONDS.observe(
+                max(0.0, time.perf_counter() - started),
+                operation="destroy",
+                outcome=outcome,
+            )
 
     # ------------------------------------------------------------------
     # Exact 6 agent-facing workspace tools (no generic shell tool)

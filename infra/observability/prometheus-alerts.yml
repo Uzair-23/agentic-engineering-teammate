@@ -1,0 +1,56 @@
+groups:
+  - name: agentic_teammate_reliability
+    rules:
+      - alert: StuckRunsDetected
+        expr: increase(api_stuck_runs_total{action="failed"}[15m]) > 0 or increase(worker_stuck_runs_detected_total{action="failed"}[15m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Task runs failed with RUN_STUCK"
+          description: "One or more task runs stalled past stage thresholds and failed with RUN_STUCK."
+
+      - alert: DeadLettersNonZero
+        expr: increase(api_dead_letters_total[10m]) > 0 or increase(worker_dead_letters_recorded_total[10m]) > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Celery jobs moved to dead_letters"
+          description: "Background jobs exhausted bounded retries and were recorded in dead_letters."
+
+      - alert: PRCreationFailuresDetected
+        expr: increase(api_pr_creations_total{outcome="failure"}[15m]) > 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Draft PR creation failures detected"
+          description: "One or more approved runs failed during draft PR creation."
+
+      - alert: DatabaseBackupFailure
+        expr: time() - pg_backup_last_success_timestamp_seconds > 93600
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "PostgreSQL backup stale or failing"
+          description: "No successful PostgreSQL backup recorded in the last 26 hours."
+
+      - alert: APIHigh5xxErrorRate
+        expr: sum(rate(api_http_requests_total{status_code=~"5.."}[5m])) / clamp_min(sum(rate(api_http_requests_total[5m])), 0.01) > 0.05
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "API 5xx error rate above 5%"
+          description: "More than 5% of API requests are returning 5xx responses over 5 minutes."
+
+      - alert: DailyTokenUsageNearLimit
+        expr: sum by (model) (increase(worker_llm_tokens_total[24h])) > 160000
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Daily token usage approaching TPD limit"
+          description: "24h token usage for {{ $labels.model }} is above 80% of a 200k TPD budget."

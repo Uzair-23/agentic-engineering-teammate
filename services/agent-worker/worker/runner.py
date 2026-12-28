@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import time
 from collections.abc import Awaitable, Callable
@@ -11,14 +12,25 @@ from typing import Any, Literal
 from uuid import UUID
 
 import structlog
-from app.models import Approval, GitHubInstallation, Repository, Task, TaskRun, TaskStatus
+from app.models import (
+    AgentEvent,
+    Approval,
+    DeadLetter,
+    GitHubInstallation,
+    Repository,
+    Task,
+    TaskRun,
+    TaskStatus,
+)
 from checkout.service import CheckoutGitHubClient, CheckoutReport, checkout_repository, cleanup
 from github_client import GitHubClient, GitHubClientConfig
 from redis.asyncio import Redis
-from sqlalchemy import select
+from shared_schemas import FailureReason
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from core.config import ConfigurationError, WorkerSettings, load_worker_settings
+from core.metrics import DEAD_LETTERS_RECORDED_TOTAL, STUCK_RUNS_DETECTED_TOTAL
 from graphs.investigation import (
     resume_plan_approval_pipeline,
     run_stage_b_investigation_pipeline,
@@ -46,6 +58,97 @@ _INVESTIGATION_DONE_STAGES = frozenset(
     }
 )
 _LOCK_TTL_SECONDS = 3600
+
+
+class TaskWallClockTimeoutError(RuntimeError):
+    """Raised when active execution time exceeds TASK_MAX_DURATION_SECONDS."""
+
+    def __init__(self, stage: str | None = None) -> None:
+        self.stage = stage
+        super().__init__(f"Task exceeded active execution wall-clock limit at stage {stage!r}")
+
+
+async def _execute_with_heartbeat_and_timeout[T](
+    run_uuid: UUID,
+    *,
+    session_factory: async_sessionmaker[AsyncSession],
+    settings: WorkerSettings,
+    stage_fn: Callable[[], str],
+    coro_factory: Callable[[], Awaitable[T]],
+    now_fn: Callable[[], datetime] = lambda: datetime.now(UTC),
+) -> T:
+    """Run a stage coroutine with periodic TaskRun heartbeats and active-time budget."""
+    segment_start = now_fn()
+    async with session_factory() as session:
+        run = (
+            await session.execute(select(TaskRun).where(TaskRun.id == run_uuid))
+        ).scalar_one_or_none()
+        initial_active = float(run.active_execution_seconds or 0.0) if run is not None else 0.0
+        if run is not None:
+            run.heartbeat_at = segment_start
+            run.last_resumed_at = segment_start
+            await session.commit()
+
+    remaining_budget = settings.TASK_MAX_DURATION_SECONDS - initial_active
+    if remaining_budget <= 0.0:
+        raise TaskWallClockTimeoutError(stage=stage_fn())
+
+    stop_event = asyncio.Event()
+
+    async def _heartbeat_loop() -> None:
+        interval = settings.RUN_HEARTBEAT_INTERVAL_SECONDS
+        while not stop_event.is_set():
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=interval)
+                break
+            except TimeoutError:
+                pass
+            now = now_fn()
+            elapsed = max(0.0, (now - segment_start).total_seconds())
+            try:
+                async with session_factory() as hb_session:
+                    hb_run = (
+                        await hb_session.execute(select(TaskRun).where(TaskRun.id == run_uuid))
+                    ).scalar_one_or_none()
+                    if hb_run is not None:
+                        hb_run.heartbeat_at = now
+                        hb_run.active_execution_seconds = initial_active + elapsed
+                        await hb_session.commit()
+            except Exception as hb_exc:
+                _LOGGER.warning(
+                    "run_heartbeat_update_failed",
+                    run_id=str(run_uuid),
+                    error_type=type(hb_exc).__name__,
+                )
+
+    heartbeat_task = asyncio.create_task(_heartbeat_loop())
+    try:
+        try:
+            return await asyncio.wait_for(coro_factory(), timeout=remaining_budget)
+        except TimeoutError as exc:
+            raise TaskWallClockTimeoutError(stage=stage_fn()) from exc
+    finally:
+        stop_event.set()
+        heartbeat_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await heartbeat_task
+        end_now = now_fn()
+        elapsed = max(0.0, (end_now - segment_start).total_seconds())
+        try:
+            async with session_factory() as end_session:
+                end_run = (
+                    await end_session.execute(select(TaskRun).where(TaskRun.id == run_uuid))
+                ).scalar_one_or_none()
+                if end_run is not None:
+                    end_run.heartbeat_at = end_now
+                    end_run.active_execution_seconds = initial_active + elapsed
+                    await end_session.commit()
+        except Exception as final_hb_exc:
+            _LOGGER.warning(
+                "run_heartbeat_finalize_failed",
+                run_id=str(run_uuid),
+                error_type=type(final_hb_exc).__name__,
+            )
 
 
 def derive_celery_task_id(run_id: UUID | str) -> str:
@@ -243,6 +346,7 @@ async def run_investigation_async(
     resolved_settings = settings if settings is not None else load_worker_settings()
     task_uuid = UUID(task_id)
     run_uuid = UUID(run_id)
+    structlog.contextvars.bind_contextvars(task_id=str(task_uuid), run_id=str(run_uuid))
 
     owns_engine = session_factory is None
     if session_factory is None:
@@ -473,18 +577,26 @@ async def run_investigation_async(
             check_cancelled=_check_cancelled,
             ensure_checkout=_ensure_checkout,
         )
-        if pipeline_fn is not run_stage_b_investigation_pipeline:
-            await _ensure_checkout()
-            await _check_cancelled("investigate")
-            current_stage = "analyzing"
-            ctx.current_stage = "analyzing"
-            result = await pipeline_fn(ctx)
-        else:
-            result = await run_stage_b_investigation_pipeline(
+
+        async def _run_pipeline() -> PipelineResult:
+            if pipeline_fn is not run_stage_b_investigation_pipeline:
+                await _ensure_checkout()
+                await _check_cancelled("investigate")
+                ctx.current_stage = "analyzing"
+                return await pipeline_fn(ctx)
+            return await run_stage_b_investigation_pipeline(
                 ctx,
                 checkpointer=checkpointer,
                 stop_after_investigation=stop_after_investigation,
             )
+
+        result = await _execute_with_heartbeat_and_timeout(
+            run_uuid,
+            session_factory=resolved_session_factory,
+            settings=resolved_settings,
+            stage_fn=lambda: ctx.current_stage if ctx is not None else current_stage,
+            coro_factory=_run_pipeline,
+        )
         await _check_cancelled(result.current_stage)
 
         async with resolved_session_factory() as session:
@@ -523,6 +635,8 @@ async def run_investigation_async(
     except Exception as exc:
         if isinstance(exc, BudgetExceededError):
             failure_reason = "BUDGET_EXHAUSTED"
+        elif isinstance(exc, TaskWallClockTimeoutError):
+            failure_reason = FailureReason.TASK_TIMEOUT.value
         elif isinstance(exc, RateLimitExceededError):
             failure_reason = f"RATE_LIMIT_{exc.limit_kind.upper()}"
         elif isinstance(exc, SandboxTimeoutError):
@@ -867,14 +981,20 @@ async def run_resume_async(
             github_write_client=github_write_client,
             publish_sleep_fn=publish_sleep_fn or asyncio.sleep,
         )
-        result = await resume_plan_approval_pipeline(
-            ctx,
-            approval_id=approval_uuid,
-            checkpointer=checkpointer,
-            on_before_node=on_before_node,
-            stop_after_plan=stop_after_plan,
-            stop_after_coding=stop_after_coding,
-            stop_after_tests=stop_after_tests,
+        result = await _execute_with_heartbeat_and_timeout(
+            run_uuid,
+            session_factory=resolved_session_factory,
+            settings=resolved_settings,
+            stage_fn=lambda: ctx.current_stage if ctx is not None else current_stage,
+            coro_factory=lambda: resume_plan_approval_pipeline(
+                ctx,
+                approval_id=approval_uuid,
+                checkpointer=checkpointer,
+                on_before_node=on_before_node,
+                stop_after_plan=stop_after_plan,
+                stop_after_coding=stop_after_coding,
+                stop_after_tests=stop_after_tests,
+            ),
         )
         return result.current_stage
 
@@ -892,6 +1012,8 @@ async def run_resume_async(
     except Exception as exc:
         if isinstance(exc, BudgetExceededError):
             failure_reason = "BUDGET_EXHAUSTED"
+        elif isinstance(exc, TaskWallClockTimeoutError):
+            failure_reason = FailureReason.TASK_TIMEOUT.value
         elif isinstance(exc, RateLimitExceededError):
             failure_reason = f"RATE_LIMIT_{exc.limit_kind.upper()}"
         elif isinstance(exc, SandboxTimeoutError):
@@ -1004,6 +1126,17 @@ def candidate_dir_is_link(path: Path) -> bool:
     return path.is_symlink()
 
 
+def _default_enqueue_investigation(task_id: str, run_id: str) -> None:
+    from worker.celery_app import celery_app
+
+    celery_app.send_task(
+        "agent_worker.run_investigation",
+        args=[task_id, run_id],
+        task_id=f"stuck-recovery:{run_id}",
+        retry=False,
+    )
+
+
 def _default_enqueue_resume(run_id: str, approval_id: str) -> None:
     from worker.celery_app import celery_app
 
@@ -1011,6 +1144,17 @@ def _default_enqueue_resume(run_id: str, approval_id: str) -> None:
         "agent_worker.resume_run",
         args=[run_id, approval_id],
         task_id=derive_resume_celery_task_id(approval_id),
+        retry=False,
+    )
+
+
+def _default_enqueue_stuck_resume(run_id: str, approval_id: str) -> None:
+    from worker.celery_app import celery_app
+
+    celery_app.send_task(
+        "agent_worker.resume_run",
+        args=[run_id, approval_id],
+        task_id=f"stuck-recovery:{run_id}:{approval_id}",
         retry=False,
     )
 
@@ -1182,6 +1326,292 @@ async def sweep_approvals_async(
                 )
 
         return {"expired": expired_count, "reenqueued": reenqueued_count}
+    finally:
+        if owns_engine and engine is not None:
+            await engine.dispose()
+
+
+_RUNNING_WATCHDOG_STATUSES = frozenset(
+    {
+        TaskStatus.QUEUED,
+        TaskStatus.ANALYZING,
+        TaskStatus.CODING,
+        TaskStatus.TESTING,
+        TaskStatus.REVIEWING,
+        TaskStatus.CREATING_PR,
+    }
+)
+
+
+async def sweep_stuck_runs_async(
+    *,
+    settings: WorkerSettings | None = None,
+    session_factory: async_sessionmaker[AsyncSession] | None = None,
+    enqueue_investigation_fn: Callable[[str, str], None] = _default_enqueue_investigation,
+    enqueue_resume_fn: Callable[[str, str], None] = _default_enqueue_stuck_resume,
+    sandbox_client: SandboxClient | None = None,
+    now_fn: Callable[[], datetime] | None = None,
+) -> dict[str, int]:
+    """Detect stalled running TaskRuns, re-enqueue once, then fail with RUN_STUCK."""
+    resolved_settings = settings if settings is not None else load_worker_settings()
+    owns_engine = session_factory is None
+    if session_factory is None:
+        engine = create_async_engine(resolved_settings.require_database_url(), pool_pre_ping=True)
+        resolved_session_factory = async_sessionmaker(
+            bind=engine,
+            class_=AsyncSession,
+            expire_on_commit=False,
+            autoflush=False,
+        )
+    else:
+        engine = None
+        resolved_session_factory = session_factory
+
+    owns_sandbox_client = False
+    resolved_sandbox_client = sandbox_client
+    if (
+        resolved_sandbox_client is None
+        and resolved_settings.SANDBOX_MANAGER_URL is not None
+        and resolved_settings.SANDBOX_API_TOKEN is not None
+    ):
+        sb_url, sb_token = resolved_settings.require_sandbox_client_config()
+        resolved_sandbox_client = SandboxClient(
+            base_url=sb_url,
+            api_token=sb_token,
+            timeout_seconds=resolved_settings.SANDBOX_CLIENT_TIMEOUT_SECONDS,
+        )
+        owns_sandbox_client = True
+
+    thresholds = resolved_settings.stuck_thresholds_by_status()
+    now = now_fn() if now_fn is not None else datetime.now(UTC)
+    reenqueued_count = 0
+    failed_count = 0
+    pending_requeue: list[tuple[str, str, str]] = []
+    sandbox_destroy_run_ids: list[UUID] = []
+
+    try:
+        async with resolved_session_factory() as session:
+            stmt = (
+                select(TaskRun, Task)
+                .join(Task, TaskRun.task_id == Task.id)
+                .where(
+                    TaskRun.status.in_(_RUNNING_WATCHDOG_STATUSES),
+                    Task.status.in_(_RUNNING_WATCHDOG_STATUSES),
+                )
+            )
+            if session.bind is not None and session.bind.dialect.name == "postgresql":
+                stmt = stmt.with_for_update(of=TaskRun, skip_locked=True)
+            rows = (await session.execute(stmt)).all()
+
+            for run, task in rows:
+                latest_event_at = (
+                    await session.execute(
+                        select(func.max(AgentEvent.created_at)).where(AgentEvent.run_id == run.id)
+                    )
+                ).scalar_one_or_none()
+                candidates = [
+                    dt
+                    for dt in (
+                        run.heartbeat_at,
+                        run.last_resumed_at,
+                        run.started_at,
+                        run.updated_at,
+                        run.created_at,
+                        latest_event_at,
+                    )
+                    if dt is not None
+                ]
+                last_activity = max(candidates)
+                if last_activity.tzinfo is None:
+                    last_activity = last_activity.replace(tzinfo=UTC)
+                threshold = thresholds.get(run.status.value, 600)
+                if (now - last_activity).total_seconds() < threshold:
+                    continue
+
+                if run.stuck_recovery_count == 0:
+                    approval_id_for_resume: UUID | None = None
+                    if run.status not in {TaskStatus.QUEUED, TaskStatus.ANALYZING}:
+                        approval_id_for_resume = (
+                            await session.execute(
+                                select(Approval.id)
+                                .where(
+                                    Approval.run_id == run.id,
+                                    Approval.decision == "approved",
+                                )
+                                .order_by(Approval.decided_at.desc())
+                                .limit(1)
+                            )
+                        ).scalar_one_or_none()
+
+                    if (
+                        run.status in {TaskStatus.QUEUED, TaskStatus.ANALYZING}
+                        or approval_id_for_resume is not None
+                    ):
+                        run.stuck_recovery_count = 1
+                        run.heartbeat_at = now
+                        session.add(
+                            AgentEvent(
+                                run_id=run.id,
+                                agent="watchdog",
+                                event_type="run_stuck_reenqueued",
+                                payload={
+                                    "task_id": str(task.id),
+                                    "run_id": str(run.id),
+                                    "stage": task.current_stage,
+                                    "status": run.status.value,
+                                    "stuck_recovery_count": 1,
+                                    "threshold_seconds": threshold,
+                                },
+                            )
+                        )
+                        if run.status in {TaskStatus.QUEUED, TaskStatus.ANALYZING}:
+                            pending_requeue.append(("investigate", str(task.id), str(run.id)))
+                        else:
+                            pending_requeue.append(
+                                ("resume", str(run.id), str(approval_id_for_resume))
+                            )
+                        reenqueued_count += 1
+                        STUCK_RUNS_DETECTED_TOTAL.inc(action="reenqueued")
+                        continue
+
+                task.status = TaskStatus.FAILED
+                task.failure_reason = FailureReason.RUN_STUCK.value
+                run.status = TaskStatus.FAILED
+                if run.completed_at is None:
+                    run.completed_at = now
+                sandbox_destroy_run_ids.append(run.id)
+                STUCK_RUNS_DETECTED_TOTAL.inc(action="failed")
+                session.add(
+                    AgentEvent(
+                        run_id=run.id,
+                        agent="watchdog",
+                        event_type="run_stuck_failed",
+                        payload={
+                            "task_id": str(task.id),
+                            "run_id": str(run.id),
+                            "stage": task.current_stage,
+                            "status": run.status.value,
+                            "failure_reason": FailureReason.RUN_STUCK.value,
+                            "stuck_recovery_count": run.stuck_recovery_count,
+                            "threshold_seconds": threshold,
+                        },
+                    )
+                )
+                failed_count += 1
+
+            await session.commit()
+
+        for kind, arg1, arg2 in pending_requeue:
+            try:
+                if kind == "investigate":
+                    enqueue_investigation_fn(arg1, arg2)
+                else:
+                    enqueue_resume_fn(arg1, arg2)
+            except Exception as exc:
+                _LOGGER.warning(
+                    "stuck_run_reenqueue_failed",
+                    kind=kind,
+                    arg1=arg1,
+                    arg2=arg2,
+                    error_type=type(exc).__name__,
+                )
+
+        if resolved_sandbox_client is not None:
+            for stuck_run_id in sandbox_destroy_run_ids:
+                try:
+                    await resolved_sandbox_client.destroy_sandbox(str(stuck_run_id))
+                except Exception as sb_exc:
+                    _LOGGER.warning(
+                        "stuck_run_sandbox_destroy_failed",
+                        run_id=str(stuck_run_id),
+                        error_type=type(sb_exc).__name__,
+                    )
+
+        return {"reenqueued": reenqueued_count, "failed": failed_count}
+    finally:
+        if owns_sandbox_client and resolved_sandbox_client is not None:
+            await resolved_sandbox_client.aclose()
+        if owns_engine and engine is not None:
+            await engine.dispose()
+
+
+async def record_dead_letter_async(
+    *,
+    task_name: str,
+    error_summary: str,
+    attempts: int,
+    task_id: str | None = None,
+    run_id: str | None = None,
+    celery_task_id: str | None = None,
+    payload: dict[str, Any] | None = None,
+    settings: WorkerSettings | None = None,
+    session_factory: async_sessionmaker[AsyncSession] | None = None,
+) -> UUID:
+    """Persist a dead-lettered Celery job and mark any associated Task/Run FAILED."""
+    resolved_settings = settings if settings is not None else load_worker_settings()
+    owns_engine = session_factory is None
+    if session_factory is None:
+        engine = create_async_engine(resolved_settings.require_database_url(), pool_pre_ping=True)
+        resolved_session_factory = async_sessionmaker(
+            bind=engine,
+            class_=AsyncSession,
+            expire_on_commit=False,
+            autoflush=False,
+        )
+    else:
+        engine = None
+        resolved_session_factory = session_factory
+
+    task_uuid = UUID(task_id) if task_id else None
+    run_uuid = UUID(run_id) if run_id else None
+    now = datetime.now(UTC)
+
+    try:
+        async with resolved_session_factory() as session:
+            dlq = DeadLetter(
+                task_name=task_name,
+                task_id=task_uuid,
+                run_id=run_uuid,
+                celery_task_id=celery_task_id,
+                error_summary=error_summary[:500],
+                attempts=attempts,
+                payload=payload or {},
+            )
+            session.add(dlq)
+            if run_uuid is not None:
+                run = (
+                    await session.execute(select(TaskRun).where(TaskRun.id == run_uuid))
+                ).scalar_one_or_none()
+                if run is not None:
+                    if task_uuid is None:
+                        task_uuid = run.task_id
+                    if run.status not in _TERMINAL_STATUSES:
+                        run.status = TaskStatus.FAILED
+                        if run.completed_at is None:
+                            run.completed_at = now
+                    session.add(
+                        AgentEvent(
+                            run_id=run.id,
+                            agent="worker",
+                            event_type="run_dead_lettered",
+                            payload={
+                                "task_name": task_name,
+                                "attempts": attempts,
+                                "failure_reason": FailureReason.DEAD_LETTERED.value,
+                                "error_summary": error_summary[:200],
+                            },
+                        )
+                    )
+            if task_uuid is not None:
+                task = (
+                    await session.execute(select(Task).where(Task.id == task_uuid))
+                ).scalar_one_or_none()
+                if task is not None and task.status not in _TERMINAL_STATUSES:
+                    task.status = TaskStatus.FAILED
+                    task.failure_reason = FailureReason.DEAD_LETTERED.value
+            await session.commit()
+            DEAD_LETTERS_RECORDED_TOTAL.inc(task_name=task_name)
+            return dlq.id
     finally:
         if owns_engine and engine is not None:
             await engine.dispose()

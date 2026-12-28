@@ -3,6 +3,7 @@
 from app.schemas.api import (
     ApiFinalReviewDecision,
     ApiPlanDecision,
+    DeadLetterRead,
     EventRead,
     FinalReviewDecisionRequest,
     FinalReviewDecisionResponse,
@@ -66,6 +67,7 @@ __all__ = [
     "DashboardPullRequestItem",
     "DashboardRepositorySummary",
     "DashboardSummaryResponse",
+    "DeadLetterRead",
     "EventRead",
     "FailureReasonCount",
     "FailureReasonsResponse",

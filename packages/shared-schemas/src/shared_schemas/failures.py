@@ -21,6 +21,7 @@ class FailureReason(StrEnum):
     CHECKPOINT_NOT_FOUND = "checkpoint_not_found"
     CONFIGURATION_ERROR = "configuration_error"
     CONTEXT_TOO_LARGE = "CONTEXT_TOO_LARGE"
+    DEAD_LETTERED = "DEAD_LETTERED"
     DRAFT_PR_UNSUPPORTED = "DRAFT_PR_UNSUPPORTED"
     EDIT_APPLY_FAILED = "EDIT_APPLY_FAILED"
     FINAL_REVIEW_EXPIRED = "FINAL_REVIEW_EXPIRED"
@@ -40,12 +41,14 @@ class FailureReason(StrEnum):
     REPAIR_OUT_OF_SCOPE = "REPAIR_OUT_OF_SCOPE"
     REPOSITORY_NOT_FOUND = "repository_not_found"
     REVISION_LIMIT_EXCEEDED = "revision_limit_exceeded"
+    RUN_STUCK = "RUN_STUCK"
     SANDBOX_ERROR = "SANDBOX_ERROR"
     SANDBOX_STATE_MISMATCH = "SANDBOX_STATE_MISMATCH"
     SANDBOX_TIMEOUT = "SANDBOX_TIMEOUT"
     SCOPE_VIOLATION = "SCOPE_VIOLATION"
     SECRET_DETECTED = "SECRET_DETECTED"
     TASK_NOT_FOUND = "task_not_found"
+    TASK_TIMEOUT = "TASK_TIMEOUT"
     TEST_ENVIRONMENT_FAILURE = "test_environment_failure"
     UNSUPPORTED_TASK = "unsupported_task"
     UNSUPPORTED_TEST_FRAMEWORK = "UNSUPPORTED_TEST_FRAMEWORK"
@@ -464,6 +467,42 @@ FAILURE_REASON_CATALOG: dict[FailureReason, FailureReasonInfo] = {
         recommended_next_action="Start a new task run or wait for automatic recovery if available.",
         retryable=True,
         who_can_act="system",
+    ),
+    FailureReason.RUN_STUCK: FailureReasonInfo(
+        code=FailureReason.RUN_STUCK,
+        title="Run Stuck",
+        plain_language_explanation=(
+            "The background task run stopped reporting heartbeats or events for too long "
+            "and could not be recovered."
+        ),
+        recommended_next_action=(
+            "Start a new task run or inspect worker logs for the stalled stage."
+        ),
+        retryable=True,
+        who_can_act="user",
+    ),
+    FailureReason.DEAD_LETTERED: FailureReasonInfo(
+        code=FailureReason.DEAD_LETTERED,
+        title="Dead-Lettered Job",
+        plain_language_explanation=(
+            "The background job exceeded its maximum delivery retries and was moved "
+            "to the dead-letter queue."
+        ),
+        recommended_next_action=(
+            "Ask an administrator to inspect the dead-letter record and start a new task run."
+        ),
+        retryable=True,
+        who_can_act="admin",
+    ),
+    FailureReason.TASK_TIMEOUT: FailureReasonInfo(
+        code=FailureReason.TASK_TIMEOUT,
+        title="Task Wall-Clock Timeout",
+        plain_language_explanation=(
+            "The task exceeded its maximum active execution time limit (excluding human wait time)."
+        ),
+        recommended_next_action="Start a new task run or break the issue into smaller scope.",
+        retryable=True,
+        who_can_act="user",
     ),
 }
 

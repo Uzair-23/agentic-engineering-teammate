@@ -31,6 +31,14 @@ function formatCreateTaskError(err: unknown): string {
         return "This issue could not be found on GitHub.";
       case "github_rate_limited":
         return "GitHub API rate limit exceeded. Please wait and try again.";
+      case "new_tasks_disabled":
+        return "New task creation is temporarily paused for maintenance. Please try again later.";
+      case "user_concurrency_limit_exceeded":
+        return "You have reached your active task concurrency limit. Wait for a running task to finish or cancel one.";
+      case "repo_concurrency_limit_exceeded":
+        return "This repository already has an active task running. Wait for it to finish before starting another.";
+      case "user_daily_token_limit_exceeded":
+        return "Your daily token quota has been reached. Please wait before starting a new task.";
       default:
         return err.detail;
     }

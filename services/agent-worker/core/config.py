@@ -143,6 +143,32 @@ class WorkerSettings(BaseSettings):
     ENVIRONMENT: Annotated[Environment, BeforeValidator(_normalize_lower)] = "development"
     LOG_LEVEL: Annotated[LogLevel, BeforeValidator(_normalize_upper)] = "INFO"
 
+    # Reliability, Heartbeats, Watchdog & Dead Letters
+    RUN_HEARTBEAT_INTERVAL_SECONDS: float = Field(default=30.0, gt=0.0, le=300.0)
+    TASK_MAX_DURATION_SECONDS: float = Field(default=1800.0, gt=0.0, le=86400.0)
+    CELERY_TASK_MAX_RETRIES: int = Field(default=3, ge=0, le=20)
+    STUCK_SWEEP_INTERVAL_SECONDS: float = Field(default=60.0, gt=0.0, le=3600.0)
+    STUCK_THRESHOLD_QUEUED_SECONDS: int = Field(default=300, ge=30, le=86400)
+    STUCK_THRESHOLD_ANALYZING_SECONDS: int = Field(default=600, ge=30, le=86400)
+    STUCK_THRESHOLD_CODING_SECONDS: int = Field(default=600, ge=30, le=86400)
+    STUCK_THRESHOLD_TESTING_SECONDS: int = Field(default=900, ge=30, le=86400)
+    STUCK_THRESHOLD_REVIEWING_SECONDS: int = Field(default=600, ge=30, le=86400)
+    STUCK_THRESHOLD_CREATING_PR_SECONDS: int = Field(default=300, ge=30, le=86400)
+    WORKER_METRICS_HOST: str = "127.0.0.1"
+    WORKER_METRICS_PORT: int = Field(default=9101, ge=0, le=65535)
+    METRICS_TOKEN: Annotated[SecretStr | None, BeforeValidator(_empty_to_none)] = None
+
+    def stuck_thresholds_by_status(self) -> dict[str, int]:
+        """Return per-stage inactivity thresholds in seconds for running statuses."""
+        return {
+            "QUEUED": self.STUCK_THRESHOLD_QUEUED_SECONDS,
+            "ANALYZING": self.STUCK_THRESHOLD_ANALYZING_SECONDS,
+            "CODING": self.STUCK_THRESHOLD_CODING_SECONDS,
+            "TESTING": self.STUCK_THRESHOLD_TESTING_SECONDS,
+            "REVIEWING": self.STUCK_THRESHOLD_REVIEWING_SECONDS,
+            "CREATING_PR": self.STUCK_THRESHOLD_CREATING_PR_SECONDS,
+        }
+
     def resolved_broker_url(self) -> str:
         """Return the Celery broker URL (CELERY_BROKER_URL or fallback to REDIS_URL)."""
         broker = self.CELERY_BROKER_URL or self.REDIS_URL

@@ -15,6 +15,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.api.deps import AppSettings, CurrentUser, RedisClient
+from app.core.metrics import SSE_CONNECTIONS_ACTIVE, SSE_CONNECTIONS_TOTAL
 from app.models import AgentEvent, Approval, Task, TaskRun, TaskStatus
 from app.services.event_stream import (
     acquire_user_stream_slot,
@@ -143,6 +144,8 @@ async def stream_task_events(
             detail="Too many concurrent SSE streams for this user",
             headers={"Retry-After": "5"},
         )
+    SSE_CONNECTIONS_TOTAL.inc(stream_type="task")
+    SSE_CONNECTIONS_ACTIVE.inc(stream_type="task")
 
     overlap_window = settings.SSE_OVERLAP_WINDOW_SIZE
     heartbeat_seconds = settings.SSE_HEARTBEAT_SECONDS
@@ -314,6 +317,7 @@ async def stream_task_events(
                 await pubsub.unsubscribe(channel)
             with contextlib.suppress(Exception):
                 await pubsub.aclose()  # type: ignore[no-untyped-call]
+            SSE_CONNECTIONS_ACTIVE.dec(stream_type="task")
             await release_user_stream_slot(redis_client, user_id=current_user.id)
 
     return StreamingResponse(
@@ -342,6 +346,8 @@ async def stream_user_tasks(
             detail="Too many concurrent SSE streams for this user",
             headers={"Retry-After": "5"},
         )
+    SSE_CONNECTIONS_TOTAL.inc(stream_type="user")
+    SSE_CONNECTIONS_ACTIVE.inc(stream_type="user")
 
     session_factory: async_sessionmaker[AsyncSession] = request.app.state.db_session_factory
     heartbeat_seconds = settings.SSE_HEARTBEAT_SECONDS
@@ -442,6 +448,7 @@ async def stream_user_tasks(
                 await pubsub.unsubscribe(channel)
             with contextlib.suppress(Exception):
                 await pubsub.aclose()  # type: ignore[no-untyped-call]
+            SSE_CONNECTIONS_ACTIVE.dec(stream_type="user")
             await release_user_stream_slot(redis_client, user_id=current_user.id)
 
     return StreamingResponse(

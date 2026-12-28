@@ -499,3 +499,19 @@ class TaskFinalReportRead(BaseModel):
     totals: ReportTotals
     failures: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
+
+
+class DeadLetterRead(BaseModel):
+    """Serialized dead-letter queue record for admin inspection."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    task_name: str
+    task_id: UUID | None = None
+    run_id: UUID | None = None
+    celery_task_id: str | None = None
+    error_summary: str
+    attempts: int
+    payload: dict[str, Any] = Field(default_factory=dict)
+    created_at: datetime

@@ -1,0 +1,133 @@
+{
+  "title": "Agentic Engineering Teammate - Operations",
+  "uid": "agentic-teammate-ops",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "30s",
+  "panels": [
+    {
+      "id": 1,
+      "title": "API Request Rate by Status",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "targets": [
+        {
+          "expr": "sum by (status_code) (rate(api_http_requests_total[5m]))",
+          "legendFormat": "{{status_code}}"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "API Latency p95 (seconds)",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum by (le, path) (rate(api_http_request_duration_seconds_bucket[5m])))",
+          "legendFormat": "p95 {{path}}"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Tasks by Status",
+      "type": "stat",
+      "gridPos": { "h": 6, "w": 8, "x": 0, "y": 8 },
+      "targets": [
+        {
+          "expr": "api_tasks_by_status",
+          "legendFormat": "{{status}}"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Celery Queue Depth & Active SSE",
+      "type": "timeseries",
+      "gridPos": { "h": 6, "w": 8, "x": 8, "y": 8 },
+      "targets": [
+        {
+          "expr": "api_celery_queue_depth",
+          "legendFormat": "queue:{{queue}}"
+        },
+        {
+          "expr": "sum(api_sse_connections_active)",
+          "legendFormat": "sse_active"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Stuck Runs & Dead Letters",
+      "type": "stat",
+      "gridPos": { "h": 6, "w": 8, "x": 16, "y": 8 },
+      "targets": [
+        {
+          "expr": "api_stuck_runs_total",
+          "legendFormat": "stuck:{{action}}"
+        },
+        {
+          "expr": "api_dead_letters_total",
+          "legendFormat": "dead_letters"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "title": "LLM Tokens/sec by Model & Node",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 14 },
+      "targets": [
+        {
+          "expr": "sum by (model, node) (rate(worker_llm_tokens_total[5m]))",
+          "legendFormat": "{{model}} ({{node}})"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "title": "LLM Call Duration p90 & Rate-Limit Wait",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 14 },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.90, sum by (le, model, node) (rate(worker_llm_call_duration_seconds_bucket[5m])))",
+          "legendFormat": "p90 {{model}} {{node}}"
+        },
+        {
+          "expr": "sum by (model, limit_kind) (rate(worker_llm_rate_limit_wait_seconds_total[5m]))",
+          "legendFormat": "wait {{model}} {{limit_kind}}"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "title": "Sandbox Operations & PR Outcomes",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 22 },
+      "targets": [
+        {
+          "expr": "sum by (operation, outcome) (rate(worker_sandbox_operations_total[5m]))",
+          "legendFormat": "sandbox:{{operation}}:{{outcome}}"
+        },
+        {
+          "expr": "api_pr_creations_total",
+          "legendFormat": "pr:{{outcome}}"
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "title": "Cache Hit Rate",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 22 },
+      "targets": [
+        {
+          "expr": "sum(rate(worker_cache_lookups_total{result=\"hit\"}[15m])) / clamp_min(sum(rate(worker_cache_lookups_total[15m])), 1)",
+          "legendFormat": "cache_hit_ratio"
+        }
+      ]
+    }
+  ]
+}

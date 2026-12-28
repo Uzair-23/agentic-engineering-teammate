@@ -129,6 +129,17 @@ class Settings(BaseSettings):
     SSE_OVERLAP_WINDOW_SIZE: int = Field(default=10, ge=1, le=200)
     EVENT_DATA_MAX_BYTES: int = Field(default=4096, ge=512, le=65536)
 
+    # Reliability, Concurrency & Admin Controls
+    NEW_TASKS_ENABLED: bool = True
+    MAX_ACTIVE_TASKS_PER_USER: int = Field(default=2, ge=1, le=50)
+    MAX_ACTIVE_TASKS_PER_REPOSITORY: int = Field(default=1, ge=1, le=20)
+    USER_DAILY_TOKEN_LIMIT: Annotated[int | None, BeforeValidator(_empty_str_to_none)] = Field(
+        default=None,
+        ge=1,
+    )
+    ADMIN_EMAILS: Annotated[list[str], NoDecode] = Field(default_factory=list)
+    METRICS_TOKEN: Annotated[SecretStr | None, BeforeValidator(_strip_optional_secret)] = None
+
     # LLM Pricing & Limit Visibility (read-only estimates for API usage endpoints)
     LLM_PRIMARY_MODEL: str = "openai/gpt-oss-120b"
     LLM_PRIMARY_RPM: int = Field(default=30, ge=1)
@@ -219,6 +230,31 @@ class Settings(BaseSettings):
         if not raw_items:
             raise ValueError("must contain at least one supported language")
         return list(dict.fromkeys(raw_items))
+
+    @field_validator("ADMIN_EMAILS", mode="before")
+    @classmethod
+    def _parse_admin_emails(cls, value: Any) -> list[str]:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            stripped = value.strip()
+            if not stripped:
+                return []
+            if stripped.startswith("["):
+                decoded = json.loads(stripped)
+                if not isinstance(decoded, list) or not all(
+                    isinstance(item, str) for item in decoded
+                ):
+                    raise ValueError("ADMIN_EMAILS must be a list of email strings")
+                return list(dict.fromkeys(item.strip().lower() for item in decoded if item.strip()))
+            return list(
+                dict.fromkeys(item.strip().lower() for item in stripped.split(",") if item.strip())
+            )
+        if isinstance(value, list):
+            if not all(isinstance(item, str) for item in value):
+                raise ValueError("ADMIN_EMAILS must be a list of email strings")
+            return list(dict.fromkeys(item.strip().lower() for item in value if item.strip()))
+        raise ValueError("ADMIN_EMAILS must be a list of emails or a comma-separated string")
 
     @field_validator("GITHUB_APP_SLUG")
     @classmethod
