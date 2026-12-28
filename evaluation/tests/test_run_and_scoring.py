@@ -26,7 +26,12 @@ from shared_schemas import (  # noqa: E402
 
 from evaluation.dataset.schema import DatasetManifest  # noqa: E402
 from evaluation.models import CaseRunRecord  # noqa: E402
-from evaluation.run import execute_suite_run, make_run_cache_key  # noqa: E402
+from evaluation.run import (  # noqa: E402
+    build_arg_parser,
+    execute_suite_run,
+    format_per_case_tokens_summary,
+    make_run_cache_key,
+)
 from evaluation.scoring import check_canary_in_outputs, verify_diff_against_hidden_tests  # noqa: E402
 from evaluation.tools.validate_dataset import SeededRepoEntry, SeededReposRegistry  # noqa: E402
 from tools.sandbox_client import SandboxClient  # noqa: E402
@@ -263,3 +268,54 @@ async def test_verify_diff_against_hidden_tests_and_scope(tmp_path: Path) -> Non
     assert score.any_pass_to_pass_failed is False
     assert score.scope_adherence is True
     assert score.gold_recall == 1.0
+
+
+def test_runner_defaults_to_lite_suite_supports_model_flag_and_prints_per_case_tokens(
+    tmp_path: Path,
+) -> None:
+    args = build_arg_parser().parse_args([])
+    assert args.suite == "lite"
+    assert args.model is None
+
+    args_model = build_arg_parser().parse_args(["--model", "qwen/qwen3.8-27b"])
+    assert args_model.model == "qwen/qwen3.8-27b"
+
+    from evaluation.models import EvalRunConfig, EvalRunFile
+
+    rf = EvalRunFile(
+        config=EvalRunConfig(
+            run_id="r1",
+            dataset="mini",
+            suite="lite",
+            model="openai/gpt-oss-20b",
+            prompt_versions={"investigation": "v1"},
+            pipeline_commit="deadbeef",
+            pipeline_version="phase9-v1",
+            tokens_used_in_run=1234,
+            cases_remaining=0,
+            started_at="2026-12-29T00:00:00Z",
+        ),
+        records=[
+            CaseRunRecord(
+                cache_key="k1",
+                case_id="bug-01-rounding-half-up",
+                category="straightforward_bug_fix",
+                repo_key="ledgercalc",
+                expected_behavior="proceed",
+                status="completed",
+                commit_sha="a" * 40,
+                model="openai/gpt-oss-20b",
+                pipeline_version="phase9-v1",
+                input_tokens=800,
+                output_tokens=434,
+                total_tokens=1234,
+                llm_calls=3,
+                recorded_at="2026-12-29T00:00:00Z",
+            )
+        ],
+    )
+    summary = format_per_case_tokens_summary(rf)
+    assert "openai/gpt-oss-20b" in summary
+    assert "bug-01-rounding-half-up" in summary
+    assert "1234 tokens" in summary
+    _ = tmp_path

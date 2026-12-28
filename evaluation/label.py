@@ -79,7 +79,7 @@ def format_case_for_labeling(
     """Format a case's issue, plan, and diff for review; hide test/review if blind=True."""
     lines = [
         "=" * 72,
-        f"Case ID: {case.id}  (Category: {case.category})",
+        f"Case ID: {case.id}  (Category: {case.category}, Model: {record.model})",
         f"Issue Title: {case.issue.title}",
         "Issue Body:",
         case.issue.body,
@@ -119,7 +119,7 @@ def label_run_interactively(
     for rec in run_file.records:
         if not rec.produced_diff:
             continue
-        if not relabel and rec.case_id in store.labels:
+        if not relabel and (rec.cache_key in store.labels or rec.case_id in store.labels):
             continue
         case = cases_by_id.get(rec.case_id)
         if case is None:
@@ -143,7 +143,7 @@ def label_run_interactively(
             continue
 
         reason = input_fn("Short reason: ").strip()
-        store.labels[rec.case_id] = HumanLabelRecord(
+        store.labels[rec.cache_key] = HumanLabelRecord(
             case_id=rec.case_id,
             cache_key=rec.cache_key,
             decision=decision,

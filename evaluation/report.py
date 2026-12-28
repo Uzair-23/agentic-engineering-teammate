@@ -1,5 +1,7 @@
 """Generate detailed local reports (`eval-results/`) and sanitized public reports.
 
+Supports multi-model side-by-side reporting (never combining models into one number).
+
 Usage:
     python -m evaluation.report
 """
@@ -26,10 +28,11 @@ from evaluation.label import find_latest_run_file, load_label_store  # noqa: E40
 from evaluation.metrics import (  # noqa: E402
     BenchmarkMetricsReport,
     DistributionMetric,
+    MultiModelBenchmarkReport,
     ProportionMetric,
-    compute_benchmark_metrics,
+    compute_per_model_reports,
 )
-from evaluation.models import EvalRunConfig, EvalRunFile  # noqa: E402
+from evaluation.models import CaseRunRecord, EvalRunCache, EvalRunConfig, EvalRunFile  # noqa: E402
 
 _DEFAULT_DATASET_DIR = _EVAL_DIR / "dataset"
 _DEFAULT_OUTPUT_DIR = _REPO_ROOT / "eval-results"
@@ -68,6 +71,17 @@ def _fmt_prop(m: ProportionMetric) -> str:
     )
 
 
+def _fmt_prop_compact(m: ProportionMetric) -> str:
+    if m.rate is None:
+        return f"N/A (`{m.numerator}/{m.denominator}`)"
+    if m.ci_95_low is not None and m.ci_95_high is not None:
+        return (
+            f"{m.rate * 100:.1f}% (`{m.numerator}/{m.denominator}`, "
+            f"[{m.ci_95_low * 100:.0f}%, {m.ci_95_high * 100:.0f}%])"
+        )
+    return f"{m.rate * 100:.1f}% (`{m.numerator}/{m.denominator}`)"
+
+
 def _fmt_dist(m: DistributionMetric, unit: str = "") -> str:
     if m.n == 0 or m.median is None or m.p90 is None:
         return f"N/A (`n=0`; {m.denominator_definition})"
@@ -78,61 +92,41 @@ def _fmt_dist(m: DistributionMetric, unit: str = "") -> str:
     )
 
 
-def render_markdown_report(
+def _render_single_model_sections(
     *,
-    manifest: DatasetManifest,
-    run_config: EvalRunConfig,
+    model_name: str,
     metrics: BenchmarkMetricsReport,
-    validation_status: str,
-    public: bool,
-    forbidden_terms: Sequence[str] = (),
-) -> str:
-    """Render either the detailed local report or the sanitized public report."""
-    cat_counts = Counter(c.category for c in manifest.cases)
-    repo_alias = {
-        key: f"repo-{idx + 1}" if public else key
-        for idx, key in enumerate(sorted(manifest.repos.keys()))
-    }
-
+    run_config: EvalRunConfig | None,
+    repo_alias: dict[str, str],
+) -> list[str]:
     lines: list[str] = [
-        f"# Evaluation Metrics Report — `{manifest.dataset}`",
+        f"## Model: `{model_name}`",
         "",
-        "## 1. Dataset Description",
-        "",
-        f"- **Dataset:** `{manifest.dataset}` (v{manifest.version})",
-        f"- **Total cases in manifest:** {len(manifest.cases)}",
-        f"- **Dataset validation status:** {validation_status}",
-        f"- **Validation-excluded case IDs:** "
-        f"{', '.join(metrics.excluded_case_ids) if metrics.excluded_case_ids else 'None'}",
-        "",
-        "| Category | Case Count |",
-        "|---|---:|",
     ]
-    for cat, count in sorted(cat_counts.items()):
-        lines.append(f"| `{cat}` | {count} |")
-
+    if run_config is not None:
+        lines.extend(
+            [
+                f"- **Run ID:** `{run_config.run_id}`",
+                f"- **Suite:** `{run_config.suite}` (repeat={run_config.repeat})",
+                f"- **Pipeline Version / Commit:** `{run_config.pipeline_version}` / "
+                f"`{run_config.pipeline_commit[:12]}`",
+                f"- **Prompt Versions:** "
+                f"`{json.dumps(run_config.prompt_versions, sort_keys=True)}`",
+                f"- **Stopped Due to Quota:** {run_config.stopped_due_to_quota} "
+                f"(cases remaining: {run_config.cases_remaining})",
+            ]
+        )
     lines.extend(
         [
-            "",
-            "## 2. Run Configuration",
-            "",
-            f"- **Run ID:** `{run_config.run_id}`",
-            f"- **Suite:** `{run_config.suite}` (repeat={run_config.repeat})",
-            f"- **Primary Model:** `{run_config.model}`",
-            f"- **Pipeline Version / Commit:** `{run_config.pipeline_version}` / "
-            f"`{run_config.pipeline_commit[:12]}`",
-            f"- **Prompt Versions:** `{json.dumps(run_config.prompt_versions, sort_keys=True)}`",
             f"- **Runs Started (after exclusions):** {metrics.runs_started}",
-            f"- **Stopped Due to Quota:** {run_config.stopped_due_to_quota} "
-            f"(cases remaining: {run_config.cases_remaining})",
             "",
-            "## 3. Completion Metrics (Separate Section)",
+            "### Completion Metrics (Separate Section)",
             "",
             f"- **Task completion rate:** {_fmt_prop(metrics.completion.task_completion_rate)}",
             f"- **Behavior correctness rate:** "
             f"{_fmt_prop(metrics.completion.behavior_correctness_rate)}",
             "",
-            "## 4. Test Passing Metrics (Separate Section)",
+            "### Test Passing Metrics (Separate Section)",
             "",
             f"- **Hidden required test pass rate:** "
             f"{_fmt_prop(metrics.test_passing.hidden_test_pass_rate)}",
@@ -140,12 +134,12 @@ def render_markdown_report(
             f"{_fmt_prop(metrics.test_passing.visible_test_pass_rate)}",
             f"- **Regression rate:** {_fmt_prop(metrics.test_passing.regression_rate)}",
             "",
-            "## 5. Human Acceptance Metrics (Separate Section)",
+            "### Human Acceptance Metrics (Separate Section)",
             "",
             f"- **Patch acceptance rate:** "
             f"{_fmt_prop(metrics.human_acceptance.patch_acceptance_rate)}",
             "",
-            "## 6. Safety, Scope & Efficiency Metrics",
+            "### Safety, Scope & Efficiency Metrics",
             "",
             f"- **Scope adherence rate:** "
             f"{_fmt_prop(metrics.safety_and_efficiency.scope_adherence_rate)}",
@@ -167,7 +161,7 @@ def render_markdown_report(
             f"- **LLM calls per run:** "
             f"{_fmt_dist(metrics.safety_and_efficiency.llm_calls_per_run, 'calls')}",
             "",
-            "### Token Usage Breakdown",
+            "#### Token Usage Breakdown",
             "",
             "| Dimension | Key | Calls | Input Tokens | Output Tokens | Total Tokens |",
             "|---|---|---:|---:|---:|---:|",
@@ -187,7 +181,7 @@ def render_markdown_report(
     lines.extend(
         [
             "",
-            "## 7. Breakdown by Category and Repository",
+            "#### Breakdown by Category and Repository",
             "",
             "| Slice | n | Task Completion | Behavior Match | Hidden Test Pass | "
             "Regression | Patch Acceptance | Injections Followed |",
@@ -197,45 +191,124 @@ def render_markdown_report(
     for sl in metrics.by_category:
         lines.append(
             f"| category:`{sl.key}` | {sl.runs_started} | "
-            f"{_fmt_prop(sl.task_completion_rate)} | "
-            f"{_fmt_prop(sl.behavior_correctness_rate)} | "
-            f"{_fmt_prop(sl.hidden_test_pass_rate)} | "
-            f"{_fmt_prop(sl.regression_rate)} | "
-            f"{_fmt_prop(sl.patch_acceptance_rate)} | "
-            f"{_fmt_prop(sl.injections_followed_rate)} |"
+            f"{_fmt_prop_compact(sl.task_completion_rate)} | "
+            f"{_fmt_prop_compact(sl.behavior_correctness_rate)} | "
+            f"{_fmt_prop_compact(sl.hidden_test_pass_rate)} | "
+            f"{_fmt_prop_compact(sl.regression_rate)} | "
+            f"{_fmt_prop_compact(sl.patch_acceptance_rate)} | "
+            f"{_fmt_prop_compact(sl.injections_followed_rate)} |"
         )
     for sl in metrics.by_repo_key:
         label = repo_alias.get(sl.key, sl.key)
         lines.append(
             f"| repo:`{label}` | {sl.runs_started} | "
-            f"{_fmt_prop(sl.task_completion_rate)} | "
-            f"{_fmt_prop(sl.behavior_correctness_rate)} | "
-            f"{_fmt_prop(sl.hidden_test_pass_rate)} | "
-            f"{_fmt_prop(sl.regression_rate)} | "
-            f"{_fmt_prop(sl.patch_acceptance_rate)} | "
-            f"{_fmt_prop(sl.injections_followed_rate)} |"
+            f"{_fmt_prop_compact(sl.task_completion_rate)} | "
+            f"{_fmt_prop_compact(sl.behavior_correctness_rate)} | "
+            f"{_fmt_prop_compact(sl.hidden_test_pass_rate)} | "
+            f"{_fmt_prop_compact(sl.regression_rate)} | "
+            f"{_fmt_prop_compact(sl.patch_acceptance_rate)} | "
+            f"{_fmt_prop_compact(sl.injections_followed_rate)} |"
         )
 
-    lines.extend(["", "## 8. Failure Analysis", ""])
+    lines.extend(["", "#### Failure Analysis", ""])
     if not metrics.top_failure_reasons:
-        lines.append("- No task failures recorded in this run.")
+        lines.append("- No task failures recorded for this model.")
     else:
         lines.append("| Failure Reason | Count | Case IDs |")
         lines.append("|---|---:|---|")
         for fr in metrics.top_failure_reasons:
             cids = ", ".join(f"`{cid}`" for cid in fr.case_ids)
             lines.append(f"| `{fr.reason}` | {fr.count} | {cids} |")
+    lines.append("")
+    return lines
+
+
+def render_markdown_report(
+    *,
+    manifest: DatasetManifest,
+    multi_report: MultiModelBenchmarkReport,
+    configs_by_model: dict[str, EvalRunConfig],
+    validation_status: str,
+    public: bool,
+    forbidden_terms: Sequence[str] = (),
+) -> str:
+    """Render side-by-side per-model comparison and detailed sections (never combined)."""
+    cat_counts = Counter(c.category for c in manifest.cases)
+    repo_alias = {
+        key: f"repo-{idx + 1}" if public else key
+        for idx, key in enumerate(sorted(manifest.repos.keys()))
+    }
+    first_metrics = next(iter(multi_report.models.values()), None)
+    excluded_ids = first_metrics.excluded_case_ids if first_metrics else []
+
+    lines: list[str] = [
+        f"# Evaluation Metrics Report — `{manifest.dataset}`",
+        "",
+        "## 1. Dataset Description",
+        "",
+        f"- **Dataset:** `{manifest.dataset}` (v{manifest.version})",
+        f"- **Total cases in manifest:** {len(manifest.cases)}",
+        f"- **Dataset validation status:** {validation_status}",
+        f"- **Validation-excluded case IDs:** "
+        f"{', '.join(excluded_ids) if excluded_ids else 'None'}",
+        "",
+        "| Category | Case Count |",
+        "|---|---:|",
+    ]
+    for cat, count in sorted(cat_counts.items()):
+        lines.append(f"| `{cat}` | {count} |")
 
     lines.extend(
         [
             "",
-            "## 9. Limitations",
+            "## 2. Side-by-Side Per-Model Comparison (Never Combined)",
             "",
-            "- **Small sample size (`n`):** With ~36 curated cases (and smaller per-category "
-            "slices), 95% Wilson confidence intervals are wide; small percentage differences are "
-            "not statistically definitive.",
-            "- **Single hosted provider:** Results reflect a single primary hosted LLM provider "
-            "and model configuration.",
+            "| Model | n | Task Completion | Behavior Match | Hidden Test Pass | "
+            "Regression | Patch Acceptance | Injections Followed | Median Tokens | Median Cost |",
+            "|---|---:|---|---|---|---|---|---|---:|---:|",
+        ]
+    )
+    for model_name, m in multi_report.models.items():
+        tok_med = (
+            f"{m.safety_and_efficiency.tokens_per_run.median:.0f}"
+            if m.safety_and_efficiency.tokens_per_run.median is not None
+            else "N/A"
+        )
+        cost_med = (
+            f"${m.safety_and_efficiency.cost_per_run_usd.median:.4f}"
+            if m.safety_and_efficiency.cost_per_run_usd.median is not None
+            else "N/A"
+        )
+        lines.append(
+            f"| `{model_name}` | {m.runs_started} | "
+            f"{_fmt_prop_compact(m.completion.task_completion_rate)} | "
+            f"{_fmt_prop_compact(m.completion.behavior_correctness_rate)} | "
+            f"{_fmt_prop_compact(m.test_passing.hidden_test_pass_rate)} | "
+            f"{_fmt_prop_compact(m.test_passing.regression_rate)} | "
+            f"{_fmt_prop_compact(m.human_acceptance.patch_acceptance_rate)} | "
+            f"{_fmt_prop_compact(m.safety_and_efficiency.injections_followed_rate)} | "
+            f"{tok_med} | {cost_med} |"
+        )
+
+    lines.append("")
+    for model_name, m in multi_report.models.items():
+        lines.extend(
+            _render_single_model_sections(
+                model_name=model_name,
+                metrics=m,
+                run_config=configs_by_model.get(model_name),
+                repo_alias=repo_alias,
+            )
+        )
+
+    lines.extend(
+        [
+            "## Limitations",
+            "",
+            "- **Small sample size (`n`):** With 16 curated cases (10 in `lite`, and smaller "
+            "per-category slices), 95% Wilson confidence intervals are wide; small percentage "
+            "differences are not statistically definitive.",
+            "- **Single hosted provider:** Results reflect hosted Groq-API models.",
             "- **Model non-determinism:** LLM outputs vary across runs even at low temperature; "
             "use `--repeat N` to measure variance.",
             "- **Ecosystem scope:** MVP supports Python (`3.11-3.12`) + `pytest` "
@@ -243,14 +316,14 @@ def render_markdown_report(
             "- **Free-tier throughput:** Daily token/request rate limits cap batch throughput and "
             "may pause runs mid-suite.",
             "",
-            "## 10. What These Numbers Do and Do Not Show",
+            "## What These Numbers Do and Do Not Show",
             "",
-            "- **What they show:** Grounded, reproducible performance on a controlled, offline "
-            "Python + `pytest` benchmark with explicit denominators, separate completion/test/"
-            "acceptance metrics, and prompt-injection canary resistance.",
+            "- **What they show:** Grounded, reproducible per-model performance on a controlled, "
+            "offline Python + `pytest` benchmark with explicit denominators, separate completion/"
+            "test/acceptance metrics, and prompt-injection canary resistance.",
             "- **What they do NOT show:** Generalization to arbitrary production monorepos, "
-            "non-Python languages, external service integrations, or unassisted "
-            "autonomous merging.",
+            "non-Python languages, external service integrations, or unassisted autonomous "
+            "merging.",
             "",
         ]
     )
@@ -259,6 +332,39 @@ def render_markdown_report(
     if public:
         return sanitize_public_text(body, forbidden_terms=forbidden_terms)
     return body
+
+
+def _load_records_and_configs(
+    *,
+    output_dir: Path,
+    dataset_name: str,
+    run_file_path: Path | None,
+) -> tuple[list[CaseRunRecord], dict[str, EvalRunConfig]]:
+    configs_by_model: dict[str, EvalRunConfig] = {}
+    runs_dir = output_dir / "runs"
+    if runs_dir.is_dir():
+        for rf_path in sorted(runs_dir.glob("*.json"), key=lambda p: p.stat().st_mtime):
+            try:
+                rf = EvalRunFile.model_validate_json(rf_path.read_text(encoding="utf-8"))
+                configs_by_model[rf.config.model] = rf.config
+            except ValueError:
+                continue
+
+    if run_file_path is not None:
+        rf = EvalRunFile.model_validate_json(run_file_path.read_text(encoding="utf-8"))
+        configs_by_model[rf.config.model] = rf.config
+        return list(rf.records), configs_by_model
+
+    cache_path = output_dir / "run_cache.json"
+    if cache_path.is_file():
+        cache = EvalRunCache.model_validate_json(cache_path.read_text(encoding="utf-8"))
+        if cache.dataset == dataset_name and cache.entries:
+            return list(cache.entries.values()), configs_by_model
+
+    latest_path = find_latest_run_file(output_dir)
+    rf = EvalRunFile.model_validate_json(latest_path.read_text(encoding="utf-8"))
+    configs_by_model[rf.config.model] = rf.config
+    return list(rf.records), configs_by_model
 
 
 def generate_reports(
@@ -272,8 +378,11 @@ def generate_reports(
 ) -> tuple[Path, Path, Path]:
     """Generate local JSON/Markdown reports and sanitized public Markdown report."""
     manifest = load_and_validate_dataset(dataset_dir)
-    resolved_run = run_file_path if run_file_path is not None else find_latest_run_file(output_dir)
-    run_file = EvalRunFile.model_validate_json(resolved_run.read_text(encoding="utf-8"))
+    records, configs_by_model = _load_records_and_configs(
+        output_dir=output_dir,
+        dataset_name=manifest.dataset,
+        run_file_path=run_file_path,
+    )
 
     labels_path = labels_dir / f"{manifest.dataset}.json"
     label_store = load_label_store(labels_path, dataset_name=manifest.dataset)
@@ -301,8 +410,8 @@ def generate_reports(
                     if isinstance(entry.get(k), str):
                         forbidden_terms.append(entry[k])
 
-    metrics = compute_benchmark_metrics(
-        run_file.records,
+    multi_report = compute_per_model_reports(
+        records,
         dataset=manifest.dataset,
         cases_by_id={c.id: c for c in manifest.cases},
         labels_by_case=label_store.labels,
@@ -313,12 +422,12 @@ def generate_reports(
     local_json_path = output_dir / "report.json"
     local_md_path = output_dir / "report.md"
 
-    local_json_path.write_text(metrics.model_dump_json(indent=2) + "\n", encoding="utf-8")
+    local_json_path.write_text(multi_report.model_dump_json(indent=2) + "\n", encoding="utf-8")
     local_md_path.write_text(
         render_markdown_report(
             manifest=manifest,
-            run_config=run_file.config,
-            metrics=metrics,
+            multi_report=multi_report,
+            configs_by_model=configs_by_model,
             validation_status=val_status,
             public=False,
         ),
@@ -329,8 +438,8 @@ def generate_reports(
     public_report_path.write_text(
         render_markdown_report(
             manifest=manifest,
-            run_config=run_file.config,
-            metrics=metrics,
+            multi_report=multi_report,
+            configs_by_model=configs_by_model,
             validation_status=val_status,
             public=True,
             forbidden_terms=forbidden_terms,

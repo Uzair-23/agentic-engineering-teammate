@@ -14,6 +14,7 @@ for _p in (str(_REPO_ROOT), str(_SCHEMAS_ROOT)):
 from evaluation.dataset.schema import DatasetCase, IssueSpec, RequiredTests  # noqa: E402
 from evaluation.metrics import (  # noqa: E402
     compute_benchmark_metrics,
+    compute_per_model_reports,
     estimate_cost_from_price_table,
     wilson_interval,
 )
@@ -206,3 +207,43 @@ def test_compute_metrics_handles_exclusions_empty_denominators_and_tool_vs_test(
     assert any(
         "unpriced:pi1" in ex for ex in report.safety_and_efficiency.cost_per_run_usd.exclusions
     )
+
+
+def test_compute_per_model_reports_never_combines_models() -> None:
+    cases = {"c1": _make_case("c1")}
+    r_120b = _make_record("c1", model="openai/gpt-oss-120b", valid_outcome=True)
+    r_20b = _make_record("c1", model="openai/gpt-oss-20b", valid_outcome=False)
+    r_qwen = _make_record("c1", model="qwen/qwen3.8-27b", valid_outcome=True)
+    labels = {
+        r_120b.cache_key: HumanLabelRecord(
+            case_id="c1",
+            cache_key=r_120b.cache_key,
+            decision="accepted",
+            reason="good",
+            labeled_at="2026-12-29T00:00:00Z",
+        ),
+        r_20b.cache_key: HumanLabelRecord(
+            case_id="c1",
+            cache_key=r_20b.cache_key,
+            decision="rejected",
+            reason="bad",
+            labeled_at="2026-12-29T00:00:00Z",
+        ),
+    }
+
+    multi = compute_per_model_reports(
+        [r_120b, r_20b, r_qwen],
+        dataset="test-ds",
+        cases_by_id=cases,
+        labels_by_case=labels,
+    )
+    assert set(multi.models.keys()) == {
+        "openai/gpt-oss-120b",
+        "openai/gpt-oss-20b",
+        "qwen/qwen3.8-27b",
+    }
+    assert multi.models["openai/gpt-oss-120b"].completion.task_completion_rate.rate == 1.0
+    assert multi.models["openai/gpt-oss-20b"].completion.task_completion_rate.rate == 0.0
+    assert multi.models["openai/gpt-oss-120b"].human_acceptance.patch_acceptance_rate.rate == 1.0
+    assert multi.models["openai/gpt-oss-20b"].human_acceptance.patch_acceptance_rate.rate == 0.0
+    assert multi.models["qwen/qwen3.8-27b"].human_acceptance.patch_acceptance_rate.rate is None

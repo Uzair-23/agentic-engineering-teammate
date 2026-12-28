@@ -369,9 +369,27 @@ async def execute_suite_run(
     return run_file
 
 
+def format_per_case_tokens_summary(run_file: EvalRunFile) -> str:
+    """Format per-case token usage at the end of a run for budget recalibration."""
+    lines = [
+        f"Per-case token usage (model={run_file.config.model}, "
+        f"suite={run_file.config.suite}, total_tokens={run_file.config.tokens_used_in_run}, "
+        f"cases_remaining={run_file.config.cases_remaining}):"
+    ]
+    for rec in run_file.records:
+        lines.append(
+            f"  - {rec.case_id} (r{rec.repeat_index}, status={rec.status}): "
+            f"{rec.total_tokens} tokens (in={rec.input_tokens}, out={rec.output_tokens}, "
+            f"llm_calls={rec.llm_calls})"
+        )
+    return "\n".join(lines)
+
+
 async def _run_live_cli(args: argparse.Namespace) -> int:
     load_dotenv(_REPO_ROOT / ".env", override=False)
     settings = load_worker_settings()
+    if getattr(args, "model", None):
+        settings = settings.model_copy(update={"LLM_PRIMARY_MODEL": str(args.model).strip()})
     if not settings.DATABASE_URL or not settings.REDIS_URL:
         raise EvalConfigurationError("DATABASE_URL and REDIS_URL must be configured")
     if settings.GITHUB_APP_ID is None or settings.GITHUB_APP_PRIVATE_KEY_PATH is None:
@@ -854,10 +872,17 @@ async def _run_live_cli(args: argparse.Namespace) -> int:
             github_write_enabled=github_write_enabled,
         )
         print(
-            f"Run {run_file.config.run_id}: completed={len(run_file.records)} "
+            f"Run {run_file.config.run_id}: model={run_file.config.model} "
+            f"completed={len(run_file.records)} "
             f"cases_remaining={run_file.config.cases_remaining} "
             f"tokens_used={run_file.config.tokens_used_in_run}"
         )
+        if run_file.config.stopped_due_to_quota:
+            print(
+                f"STOPPED EARLY: daily token quota reached for {run_file.config.model}; "
+                "partial results cached and saved."
+            )
+        print(format_per_case_tokens_summary(run_file))
         return 0
     finally:
         await github_client.aclose()
@@ -868,6 +893,11 @@ async def _run_live_cli(args: argparse.Namespace) -> int:
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Run Phase 9 evaluation suite.")
     parser.add_argument("--suite", default="lite", help="full | lite | smoke | category=<name>")
+    parser.add_argument(
+        "--model",
+        default=None,
+        help="Optional model ID override for LLM_PRIMARY_MODEL (cached & reported per model).",
+    )
     parser.add_argument("--dataset-dir", default=str(_DEFAULT_DATASET_DIR))
     parser.add_argument("--repos-map", default=str(_DEFAULT_REPOS_MAP))
     parser.add_argument("--output-dir", default=str(_DEFAULT_OUTPUT_DIR))

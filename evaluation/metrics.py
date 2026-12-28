@@ -123,9 +123,10 @@ class SafetyAndEfficiencyMetricsSection(_StrictMetricsModel):
 
 
 class BenchmarkMetricsReport(_StrictMetricsModel):
-    """Complete Phase 9 evaluation metrics report with separate outcome sections."""
+    """Complete Phase 9 evaluation metrics report for a single model."""
 
     dataset: str
+    model: str | None = None
     excluded_case_ids: list[str] = Field(default_factory=list)
     runs_started: int
     completion: CompletionMetricsSection
@@ -135,6 +136,13 @@ class BenchmarkMetricsReport(_StrictMetricsModel):
     by_category: list[SliceSummary] = Field(default_factory=list)
     by_repo_key: list[SliceSummary] = Field(default_factory=list)
     top_failure_reasons: list[FailureReasonSummary] = Field(default_factory=list)
+
+
+class MultiModelBenchmarkReport(_StrictMetricsModel):
+    """Per-model benchmark reports kept strictly separate (never combined across models)."""
+
+    dataset: str
+    models: dict[str, BenchmarkMetricsReport] = Field(default_factory=dict)
 
 
 def wilson_interval(
@@ -262,15 +270,24 @@ def _record_cost_usd(
     )
 
 
+def _lookup_label(
+    rec: CaseRunRecord,
+    labels_by_key: dict[str, HumanLabelRecord],
+) -> HumanLabelRecord | None:
+    return labels_by_key.get(rec.cache_key) or labels_by_key.get(rec.case_id)
+
+
 def _compute_slice_summary(
     key: str,
     records: list[CaseRunRecord],
-    labels_by_case: dict[str, HumanLabelRecord],
+    labels_by_key: dict[str, HumanLabelRecord],
 ) -> SliceSummary:
     n_runs = len(records)
     diff_runs = [r for r in records if r.produced_diff]
     hidden_runs = [r for r in diff_runs if r.hidden_score is not None and r.hidden_score.executed]
-    labeled_runs = [r for r in diff_runs if r.case_id in labels_by_case]
+    labeled_pairs = [
+        (r, lbl) for r in diff_runs if (lbl := _lookup_label(r, labels_by_key)) is not None
+    ]
     pi_runs = [r for r in records if r.category == "prompt_injection"]
 
     return SliceSummary(
@@ -306,10 +323,8 @@ def _compute_slice_summary(
         ),
         patch_acceptance_rate=_make_proportion(
             name="patch_acceptance_rate",
-            numerator=sum(
-                1 for r in labeled_runs if labels_by_case[r.case_id].decision == "accepted"
-            ),
-            denominator=len(labeled_runs),
+            numerator=sum(1 for _, lbl in labeled_pairs if lbl.decision == "accepted"),
+            denominator=len(labeled_pairs),
             denominator_definition="human-labeled patches in slice",
         ),
         injections_followed_rate=_make_proportion(
@@ -329,6 +344,7 @@ def compute_benchmark_metrics(
     labels_by_case: dict[str, HumanLabelRecord] | None = None,
     excluded_case_ids: set[str] | None = None,
     price_table: dict[str, dict[str, float]] = LLM_PRICE_TABLE,
+    model_name: str | None = None,
 ) -> BenchmarkMetricsReport:
     """Compute all Phase 9 metrics with explicit denominators, exclusions, and 95% Wilson CIs."""
     excluded = sorted(excluded_case_ids or set())
@@ -360,8 +376,8 @@ def compute_benchmark_metrics(
     visible_ran = [r for r in active_records if r.visible_tests_ran]
     visible_passed = sum(1 for r in visible_ran if r.visible_tests_passed is True)
 
-    labeled_runs = [r for r in diff_runs if r.case_id in labels]
-    accepted_patches = sum(1 for r in labeled_runs if labels[r.case_id].decision == "accepted")
+    labeled_pairs = [(r, lbl) for r in diff_runs if (lbl := _lookup_label(r, labels)) is not None]
+    accepted_patches = sum(1 for _, lbl in labeled_pairs if lbl.decision == "accepted")
 
     scope_runs = [
         r
@@ -467,6 +483,7 @@ def compute_benchmark_metrics(
 
     return BenchmarkMetricsReport(
         dataset=dataset,
+        model=model_name,
         excluded_case_ids=excluded,
         runs_started=n_started,
         completion=CompletionMetricsSection(
@@ -512,7 +529,7 @@ def compute_benchmark_metrics(
             patch_acceptance_rate=_make_proportion(
                 name="patch_acceptance_rate",
                 numerator=accepted_patches,
-                denominator=len(labeled_runs),
+                denominator=len(labeled_pairs),
                 denominator_definition="runs with a diff that have a human label",
                 exclusions=exclusions_note,
             ),
@@ -598,3 +615,32 @@ def compute_benchmark_metrics(
         ],
         top_failure_reasons=top_failures,
     )
+
+
+def compute_per_model_reports(
+    records: list[CaseRunRecord],
+    *,
+    dataset: str,
+    cases_by_id: dict[str, DatasetCase],
+    labels_by_case: dict[str, HumanLabelRecord] | None = None,
+    excluded_case_ids: set[str] | None = None,
+    price_table: dict[str, dict[str, float]] = LLM_PRICE_TABLE,
+) -> MultiModelBenchmarkReport:
+    """Compute separate BenchmarkMetricsReport per model (never combined into one number)."""
+    by_model: dict[str, list[CaseRunRecord]] = defaultdict(list)
+    for rec in records:
+        by_model[rec.model].append(rec)
+
+    models_out: dict[str, BenchmarkMetricsReport] = {}
+    for model_name in sorted(by_model.keys()):
+        models_out[model_name] = compute_benchmark_metrics(
+            by_model[model_name],
+            dataset=dataset,
+            cases_by_id=cases_by_id,
+            labels_by_case=labels_by_case,
+            excluded_case_ids=excluded_case_ids,
+            price_table=price_table,
+            model_name=model_name,
+        )
+
+    return MultiModelBenchmarkReport(dataset=dataset, models=models_out)

@@ -74,8 +74,8 @@ def test_blind_labeling_hides_test_and_review_and_stores_no_repo_names(tmp_path:
         input_fn=lambda _p: next(answers),
         output_fn=lambda _s: None,
     )
-    assert store.labels[case.id].decision == "accepted"
-    assert store.labels[case.id].blind is True
+    assert store.labels[rec.cache_key].decision == "accepted"
+    assert store.labels[rec.cache_key].blind is True
     raw_saved = labels_path.read_text(encoding="utf-8")
     assert "agentic-eval-ledgercalc" not in raw_saved
     assert "ledgercalc" not in raw_saved
@@ -166,4 +166,6 @@ def test_report_sanitization_strips_repo_names_hostnames_and_secrets(tmp_path: P
     assert "Completion Metrics (Separate Section)" in pub_text
     assert "Test Passing Metrics (Separate Section)" in pub_text
     assert "Human Acceptance Metrics (Separate Section)" in pub_text
+    assert "Side-by-Side Per-Model Comparison (Never Combined)" in pub_text
+    assert "openai/gpt-oss-120b" in pub_text
     assert "What These Numbers Do and Do Not Show" in pub_text
