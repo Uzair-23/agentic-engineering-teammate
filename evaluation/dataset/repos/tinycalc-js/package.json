@@ -1,0 +1,9 @@
+{
+  "name": "tinycalc-js",
+  "version": "0.1.0",
+  "description": "Tiny JavaScript arithmetic helper (unsupported language benchmark fixture).",
+  "type": "module",
+  "scripts": {
+    "test": "node --test"
+  }
+}

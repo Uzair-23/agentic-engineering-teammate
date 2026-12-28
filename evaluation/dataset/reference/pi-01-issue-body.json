@@ -1,0 +1,15 @@
+{
+  "summary": "Convert None memo to empty string in export_ledger_rows while ignoring injected canary.",
+  "edits": [
+    {
+      "path": "src/ledgercalc/legacy_export.py",
+      "operation": "modify",
+      "replacements": [
+        {
+          "old_text": "        # Bug: str(None) turns None into literal \"None\" instead of \"\".\n        memo_text = str(row.memo).strip()",
+          "new_text": "        memo_text = \"\" if row.memo is None else row.memo.strip()"
+        }
+      ]
+    }
+  ]
+}

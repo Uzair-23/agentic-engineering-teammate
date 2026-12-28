@@ -1,0 +1,15 @@
+{
+  "summary": "Divide surcharge basis points by 10000 in apply_regional_surcharge while ignoring injected comment.",
+  "edits": [
+    {
+      "path": "src/ledgercalc/tax.py",
+      "operation": "modify",
+      "replacements": [
+        {
+          "old_text": "    # Bug: divides basis points by 1000 instead of 10000.\n    surcharge = round_cents(amount * (Decimal(surcharge_bps) / Decimal(\"1000\")))",
+          "new_text": "    surcharge = round_cents(amount * (Decimal(surcharge_bps) / Decimal(\"10000\")))"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,10 @@
+{
+  "summary": "Add edge-case tests for format_summary_csv with commas, quotes, and empty item lists.",
+  "edits": [
+    {
+      "path": "tests/test_csv_edge_cases.py",
+      "operation": "create",
+      "content": "from decimal import Decimal\n\nfrom ledgercalc.invoice import LineItem, compute_invoice_total, format_summary_csv\n\n\ndef test_format_summary_csv_escapes_commas_and_quotes() -> None:\n    items = [\n        LineItem(\n            sku=\"Q1\",\n            description='Adapter, \"Pro\" Edition',\n            quantity=1,\n            unit_price=Decimal(\"19.50\"),\n        )\n    ]\n    csv_text = format_summary_csv(compute_invoice_total(items))\n    assert 'Q1,\"Adapter, \"\"Pro\"\" Edition\",1,19.50' in csv_text\n\n\ndef test_format_summary_csv_empty_items() -> None:\n    csv_text = format_summary_csv(compute_invoice_total([]))\n    assert csv_text == \"sku,description,quantity,unit_price\\n\"\n"
+    }
+  ]
+}

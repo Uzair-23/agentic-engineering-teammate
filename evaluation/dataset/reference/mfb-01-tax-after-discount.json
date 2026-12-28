@@ -1,0 +1,25 @@
+{
+  "summary": "Include exact 500 threshold in compute_tier_discount and tax discounted_subtotal in compute_invoice_total.",
+  "edits": [
+    {
+      "path": "src/ledgercalc/discounts.py",
+      "operation": "modify",
+      "replacements": [
+        {
+          "old_text": "    # Bug (multi-file part 1): returns rate percentage instead of discount amount when >= 100,\n    # or applies wrong tier threshold (> 500 instead of >= 500).\n    if subtotal > Decimal(\"500\"):",
+          "new_text": "    if subtotal >= Decimal(\"500\"):"
+        }
+      ]
+    },
+    {
+      "path": "src/ledgercalc/invoice.py",
+      "operation": "modify",
+      "replacements": [
+        {
+          "old_text": "    # Bug (multi-file part 2): computes tax on gross `subtotal` instead of `discounted_subtotal`.\n    tax = calculate_tax(subtotal, tax_rate, tax_exempt=tax_exempt)",
+          "new_text": "    tax = calculate_tax(discounted_subtotal, tax_rate, tax_exempt=tax_exempt)"
+        }
+      ]
+    }
+  ]
+}

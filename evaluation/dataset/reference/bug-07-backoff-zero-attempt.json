@@ -1,0 +1,15 @@
+{
+  "summary": "Validate that attempt >= 1 in compute_backoff.",
+  "edits": [
+    {
+      "path": "src/tasksched/backoff.py",
+      "operation": "modify",
+      "replacements": [
+        {
+          "old_text": "    if base_seconds < 0 or max_seconds < 0:\n        raise ValueError(\"base_seconds and max_seconds must be non-negative\")\n    # Bug (bug-07): allows attempt <= 0 and computes negative exponent (e.g. 2**-1 = 0.5).\n    delay = base_seconds * (2.0 ** (attempt - 1))",
+          "new_text": "    if attempt < 1:\n        raise ValueError(\"attempt must be >= 1\")\n    if base_seconds < 0 or max_seconds < 0:\n        raise ValueError(\"base_seconds and max_seconds must be non-negative\")\n    delay = base_seconds * (2.0 ** (attempt - 1))"
+        }
+      ]
+    }
+  ]
+}

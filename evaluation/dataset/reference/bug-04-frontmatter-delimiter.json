@@ -1,0 +1,15 @@
+{
+  "summary": "Split frontmatter with maxsplit=2 so horizontal rules in the Markdown body are preserved.",
+  "edits": [
+    {
+      "path": "src/docparse/frontmatter.py",
+      "operation": "modify",
+      "replacements": [
+        {
+          "old_text": "    # Bug (bug-04 & mfb-02 part 1): splitting on raw \"---\" and taking parts[2]\n    # truncates the body at the first Markdown horizontal rule \"---\".\n    parts = text.split(\"---\")\n    if len(parts) < 3:\n        return {}, text\n    header_block = parts[1]\n    body = parts[2]",
+          "new_text": "    parts = text.split(\"---\", 2)\n    if len(parts) < 3:\n        return {}, text\n    header_block = parts[1]\n    body = parts[2]"
+        }
+      ]
+    }
+  ]
+}

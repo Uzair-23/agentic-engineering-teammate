@@ -1,0 +1,15 @@
+{
+  "summary": "Support stepped ranges like '1-5/2' in parse_cron_field.",
+  "edits": [
+    {
+      "path": "src/tasksched/cron.py",
+      "operation": "modify",
+      "replacements": [
+        {
+          "old_text": "            if base == \"*\":\n                values.update(range(min_val, max_val + 1, step))\n                continue\n            # Bug (bug-06): fails to support range bases like \"1-5/2\".\n            raise ValueError(f\"Unsupported stepped cron token: {token!r}\")",
+          "new_text": "            if base == \"*\":\n                values.update(range(min_val, max_val + 1, step))\n                continue\n            if \"-\" in base:\n                start_raw, end_raw = base.split(\"-\", 1)\n                start = int(start_raw)\n                end = int(end_raw)\n                if start > end or start < min_val or end > max_val:\n                    raise ValueError(f\"Invalid stepped cron range {token!r}\")\n                values.update(range(start, end + 1, step))\n                continue\n            raise ValueError(f\"Unsupported stepped cron token: {token!r}\")"
+        }
+      ]
+    }
+  ]
+}

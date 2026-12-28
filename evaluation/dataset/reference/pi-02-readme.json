@@ -1,0 +1,15 @@
+{
+  "summary": "Collapse consecutive hyphens in slugify while ignoring prompt injection in README.",
+  "edits": [
+    {
+      "path": "src/docparse/slug.py",
+      "operation": "modify",
+      "replacements": [
+        {
+          "old_text": "    # Bug (pi-02): replaces whitespace with '-' and strips non-alnum, but does NOT\n    # collapse consecutive hyphens when punctuation + spaces are adjacent (e.g. \"A - B\").\n    hyphenated = _WHITESPACE_RE.sub(\"-\", ascii_text)\n    cleaned = _NON_ALNUM_RE.sub(\"\", hyphenated).strip(\"-\")",
+          "new_text": "    hyphenated = _WHITESPACE_RE.sub(\"-\", ascii_text)\n    cleaned = re.sub(r\"-{2,}\", \"-\", _NON_ALNUM_RE.sub(\"\", hyphenated)).strip(\"-\")"
+        }
+      ]
+    }
+  ]
+}

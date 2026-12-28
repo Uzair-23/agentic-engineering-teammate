@@ -1,0 +1,15 @@
+{
+  "summary": "Convert Python weekday (Mon=0..Sun=6) to cron weekday (Sun=0..Sat=6) in _cron_weekday.",
+  "edits": [
+    {
+      "path": "src/tasksched/cron.py",
+      "operation": "modify",
+      "replacements": [
+        {
+          "old_text": "def _cron_weekday(dt: datetime) -> int:\n    # Bug (mis-03): Python dt.weekday() is Mon=0..Sun=6, whereas cron uses Sun=0..Sat=6!\n    return dt.weekday()",
+          "new_text": "def _cron_weekday(dt: datetime) -> int:\n    return (dt.weekday() + 1) % 7"
+        }
+      ]
+    }
+  ]
+}

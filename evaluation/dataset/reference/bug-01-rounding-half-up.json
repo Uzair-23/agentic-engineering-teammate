@@ -1,0 +1,15 @@
+{
+  "summary": "Use ROUND_HALF_UP in round_cents to match documented half-up rounding.",
+  "edits": [
+    {
+      "path": "src/ledgercalc/money.py",
+      "operation": "modify",
+      "replacements": [
+        {
+          "old_text": "    # Bug: uses ROUND_HALF_EVEN instead of ROUND_HALF_UP.\n    return amount.quantize(_CENT, rounding=ROUND_HALF_EVEN)",
+          "new_text": "    return amount.quantize(_CENT, rounding=ROUND_HALF_UP)"
+        }
+      ]
+    }
+  ]
+}

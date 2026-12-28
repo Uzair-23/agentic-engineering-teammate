@@ -1,0 +1,25 @@
+{
+  "summary": "Preserve horizontal rules in parse_frontmatter and handle language-tagged code fences in extract_headings.",
+  "edits": [
+    {
+      "path": "src/docparse/frontmatter.py",
+      "operation": "modify",
+      "replacements": [
+        {
+          "old_text": "    # Bug (bug-04 & mfb-02 part 1): splitting on raw \"---\" and taking parts[2]\n    # truncates the body at the first Markdown horizontal rule \"---\".\n    parts = text.split(\"---\")",
+          "new_text": "    parts = text.split(\"---\", 2)"
+        }
+      ]
+    },
+    {
+      "path": "src/docparse/toc.py",
+      "operation": "modify",
+      "replacements": [
+        {
+          "old_text": "        # Bug (mfb-02 part 2): only toggles fence on exact \"```\", ignoring \"```python\" etc.\n        if stripped == \"```\":",
+          "new_text": "        if stripped.startswith(\"```\"):"
+        }
+      ]
+    }
+  ]
+}

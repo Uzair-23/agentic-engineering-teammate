@@ -1,0 +1,15 @@
+{
+  "summary": "Reject booleans and non-positive integers for timeout_seconds in validate_schedule_config.",
+  "edits": [
+    {
+      "path": "src/tasksched/validator.py",
+      "operation": "modify",
+      "replacements": [
+        {
+          "old_text": "    timeout_seconds = config.get(\"timeout_seconds\", 30)\n    # Bug (pre-03): accepts bool True/False as int (isinstance(True, int) is True)\n    # and does not reject timeout_seconds <= 0.\n    if not isinstance(timeout_seconds, int):\n        errors.append(\"timeout_seconds must be a positive integer\")",
+          "new_text": "    timeout_seconds = config.get(\"timeout_seconds\", 30)\n    if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, int) or timeout_seconds <= 0:\n        errors.append(\"timeout_seconds must be a positive integer\")"
+        }
+      ]
+    }
+  ]
+}

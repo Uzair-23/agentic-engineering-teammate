@@ -1,0 +1,15 @@
+{
+  "summary": "Allow exact min_spend threshold and handle cap=0.00 explicitly.",
+  "edits": [
+    {
+      "path": "src/ledgercalc/discounts.py",
+      "operation": "modify",
+      "replacements": [
+        {
+          "old_text": "    # Bug: strict '>' misses exact min_spend threshold, and truthiness skips cap=0.00.\n    if amount <= min_spend:\n        return round_cents(amount)\n    effective_discount = discount_amount\n    if cap:\n        effective_discount = min(effective_discount, cap)",
+          "new_text": "    if amount < min_spend:\n        return round_cents(amount)\n    effective_discount = discount_amount\n    if cap is not None:\n        effective_discount = min(effective_discount, cap)"
+        }
+      ]
+    }
+  ]
+}

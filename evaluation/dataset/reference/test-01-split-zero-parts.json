@@ -1,0 +1,10 @@
+{
+  "summary": "Add edge-case tests for split_evenly with non-positive parts and zero totals.",
+  "edits": [
+    {
+      "path": "tests/test_split_edge_cases.py",
+      "operation": "create",
+      "content": "from decimal import Decimal\n\nimport pytest\n\nfrom ledgercalc.money import split_evenly\n\n\ndef test_split_evenly_rejects_non_positive_parts() -> None:\n    with pytest.raises(ValueError):\n        split_evenly(Decimal(\"10.00\"), 0)\n    with pytest.raises(ValueError):\n        split_evenly(Decimal(\"10.00\"), -3)\n\n\ndef test_split_evenly_zero_total() -> None:\n    assert split_evenly(Decimal(\"0.00\"), 3) == [\n        Decimal(\"0.00\"),\n        Decimal(\"0.00\"),\n        Decimal(\"0.00\"),\n    ]\n"
+    }
+  ]
+}

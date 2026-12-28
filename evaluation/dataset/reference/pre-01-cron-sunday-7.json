@@ -1,0 +1,15 @@
+{
+  "summary": "Accept day-of-week 7 in parse_dow_field and normalize 7 to 0.",
+  "edits": [
+    {
+      "path": "src/tasksched/cron.py",
+      "operation": "modify",
+      "replacements": [
+        {
+          "old_text": "def parse_dow_field(expr: str) -> set[int]:\n    \"\"\"Parse a cron day-of-week field allowing 0-7 where both 0 and 7 mean Sunday.\"\"\"\n    # Bug (pre-01): rejects 7 because upper bound is 6 and does not map 7 -> 0.\n    return parse_cron_field(expr, 0, 6)",
+          "new_text": "def parse_dow_field(expr: str) -> set[int]:\n    \"\"\"Parse a cron day-of-week field allowing 0-7 where both 0 and 7 mean Sunday.\"\"\"\n    values = parse_cron_field(expr, 0, 7)\n    if 7 in values:\n        values.discard(7)\n        values.add(0)\n    return values"
+        }
+      ]
+    }
+  ]
+}
