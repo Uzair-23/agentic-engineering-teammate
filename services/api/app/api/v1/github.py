@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from typing import Annotated
 from urllib.parse import quote
 from uuid import UUID
@@ -29,6 +30,7 @@ from app.api.deps import (
 )
 from app.models import GitHubInstallation, User
 from app.schemas import GitHubInstallUrlResponse, GitHubSyncResponse
+from app.services.audit import record_audit_log
 from app.services.github_state import (
     INSTALL_STATE_TTL_SECONDS,
     InvalidInstallStateError,
@@ -168,6 +170,26 @@ async def github_install_callback(
             url=_repositories_redirect_url(web_base_url, "error=user_not_found"),
             status_code=status.HTTP_302_FOUND,
         )
+
+    if settings.AUTH_MODE == "github":
+        raw_insts = await redis_client.get(f"user:installations:{user.id}")
+        allowed_ids = set(json.loads(raw_insts)) if raw_insts is not None else set()
+        if installation_id not in allowed_ids:
+            await record_audit_log(
+                session,
+                actor_user_id=user.id,
+                actor_type="user",
+                action="installation_link",
+                target_type="github_installation",
+                target_id=str(installation_id),
+                result="denied",
+                metadata={"reason": "installation_not_accessible_to_user"},
+            )
+            await session.commit()
+            return RedirectResponse(
+                url=_repositories_redirect_url(web_base_url, "error=installation_not_authorized"),
+                status_code=status.HTTP_302_FOUND,
+            )
 
     try:
         remote_installation = await github_client.get_installation(installation_id)

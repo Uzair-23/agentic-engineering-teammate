@@ -562,29 +562,61 @@ async function parseJsonSafe(response: Response): Promise<unknown> {
 }
 
 interface RequestOptions {
-  method?: "GET" | "POST";
+  method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
   headers?: Record<string, string>;
   body?: string;
+}
+
+export function readCsrfToken(): string | null {
+  if (typeof document === "undefined") {
+    return null;
+  }
+  const cookies = document.cookie.split(";");
+  for (const name of ["__Host-csrf", "csrf_token"]) {
+    for (const part of cookies) {
+      const idx = part.indexOf("=");
+      if (idx === -1) {
+        continue;
+      }
+      const key = part.slice(0, idx).trim();
+      if (key === name) {
+        return decodeURIComponent(part.slice(idx + 1).trim());
+      }
+    }
+  }
+  return null;
 }
 
 async function requestJson<T>(path: string, options: RequestOptions = {}): Promise<T> {
   const baseUrl = getApiBaseUrl();
   const method = options.method ?? "GET";
+  const isUnsafe = method !== "GET";
+  const csrfToken = isUnsafe ? readCsrfToken() : null;
   const headers: Record<string, string> = {
     Accept: "application/json",
     ...(options.body ? { "Content-Type": "application/json" } : {}),
+    ...(csrfToken ? { "X-CSRF-Token": csrfToken } : {}),
     ...options.headers,
   };
 
   const response = await fetch(`${baseUrl}${path}`, {
     method,
     cache: "no-store",
+    credentials: "include",
     headers,
     body: options.body,
   });
 
   const body = await parseJsonSafe(response);
   if (!response.ok) {
+    if (
+      response.status === 401 &&
+      typeof window !== "undefined" &&
+      window.location.pathname !== "/login" &&
+      window.location.pathname !== "/not-invited"
+    ) {
+      window.location.assign("/login?reason=session_expired");
+    }
     const errorInfo = extractErrorInfo(
       body,
       `Request failed with HTTP ${response.status}`,
@@ -600,6 +632,14 @@ async function requestJson<T>(path: string, options: RequestOptions = {}): Promi
     throw new ApiError(response.status, "API returned an empty response body.");
   }
   return body as T;
+}
+
+export function getGithubLoginUrl(): string {
+  return `${getApiBaseUrl()}/api/v1/auth/github/login`;
+}
+
+export function logout(): Promise<{ status: string }> {
+  return requestJson<{ status: string }>("/api/v1/auth/logout", { method: "POST" });
 }
 
 export function getHealth(): Promise<HealthResponse> {

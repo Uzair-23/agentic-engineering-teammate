@@ -4,6 +4,7 @@ from app.models.entities import (
     AgentEvent,
     Approval,
     Artifact,
+    AuditLog,
     DeadLetter,
     GitHubInstallation,
     PullRequest,
@@ -12,6 +13,7 @@ from app.models.entities import (
     TaskRun,
     ToolExecution,
     User,
+    UserSession,
     WebhookDelivery,
 )
 from app.models.enums import (
@@ -25,6 +27,7 @@ __all__ = [
     "AgentEvent",
     "Approval",
     "Artifact",
+    "AuditLog",
     "DeadLetter",
     "GitHubInstallation",
     "PullRequest",
@@ -35,6 +38,7 @@ __all__ = [
     "TaskStatus",
     "ToolExecution",
     "User",
+    "UserSession",
     "WEBHOOK_DELIVERY_STATUS_ENUM",
     "WebhookDelivery",
     "WebhookDeliveryStatus",

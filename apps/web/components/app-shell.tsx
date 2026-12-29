@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useCallback, useEffect, useState, type ReactNode } from "react";
-import { getDashboardSummary, getUserStreamUrl } from "@/lib/api";
+import { getDashboardSummary, getUserStreamUrl, logout } from "@/lib/api";
 import { useEventStream } from "@/lib/use-event-stream";
 
 const BASE_TITLE = "Agentic Teammate";
@@ -11,6 +11,17 @@ const BASE_TITLE = "Agentic Teammate";
 export function AppShell({ children }: { children: ReactNode }) {
   const pathname = usePathname();
   const [attentionCount, setAttentionCount] = useState<number>(0);
+
+  const handleLogout = useCallback(async () => {
+    try {
+      await logout();
+    } catch {
+      // Redirect even if session already expired.
+    }
+    if (typeof window !== "undefined") {
+      window.location.assign("/login");
+    }
+  }, []);
 
   const refreshAttentionCount = useCallback(async () => {
     try {
@@ -141,6 +152,13 @@ export function AppShell({ children }: { children: ReactNode }) {
                 </Link>
               );
             })}
+            <button
+              type="button"
+              onClick={() => void handleLogout()}
+              className="rounded border border-slate-200 px-2 py-1 text-xs font-medium text-slate-600 hover:bg-slate-100 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
+            >
+              Sign out
+            </button>
           </nav>
         </div>
       </header>
