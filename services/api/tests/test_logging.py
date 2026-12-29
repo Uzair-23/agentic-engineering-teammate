@@ -25,6 +25,17 @@ def _make_settings(*, environment: str = "development") -> Settings:
         or os.environ.get("REDIS_URL")
         or "redis://127.0.0.1:6380/0"
     )
+    if environment == "development":
+        return Settings(
+            ENVIRONMENT="development",
+            LOG_LEVEL="INFO",
+            DATABASE_URL=PostgresDsn(db_url),
+            REDIS_URL=RedisDsn(redis_url),
+            CORS_ORIGINS=["http://localhost:3000"],
+            DEV_USER_EMAIL="dev-user@example.com",
+        )
+    from pydantic import AnyHttpUrl, SecretStr
+
     return Settings(
         ENVIRONMENT=environment,  # type: ignore[arg-type]
         LOG_LEVEL="INFO",
@@ -32,6 +43,11 @@ def _make_settings(*, environment: str = "development") -> Settings:
         REDIS_URL=RedisDsn(redis_url),
         CORS_ORIGINS=["http://localhost:3000"],
         DEV_USER_EMAIL="dev-user@example.com",
+        AUTH_MODE="github",
+        GITHUB_APP_CLIENT_ID="Iv1.test",
+        GITHUB_APP_CLIENT_SECRET=SecretStr("test-secret"),
+        WEB_BASE_URL=AnyHttpUrl("http://localhost:3000"),
+        ALLOWED_GITHUB_LOGINS=["alice"],
     )
 
 

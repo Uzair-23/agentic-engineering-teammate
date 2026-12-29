@@ -8,7 +8,7 @@ from typing import Annotated, Any, Literal, NoReturn, cast
 from uuid import UUID
 
 import structlog
-from fastapi import APIRouter, Header, HTTPException, Query, Response, status
+from fastapi import APIRouter, Header, HTTPException, Query, Request, Response, status
 from github_client import (
     GitHubClient,
     GitHubClientError,
@@ -47,8 +47,11 @@ from app.api.deps import (
     OptionalGitHubAppClient,
     RedisClient,
     TaskEnqueuerDep,
+    ensure_eval_repo_allowed,
+    is_eval_service_actor,
 )
 from app.core.config import Settings
+from app.core.rate_limit import enforce_rate_limit
 from app.models import (
     AgentEvent,
     Approval,
@@ -91,6 +94,7 @@ from app.schemas import (
     TaskVerificationSummary,
     ToolExecutionRead,
 )
+from app.services.audit import record_audit_log
 from app.services.event_stream import publish_stream_wakeup
 from app.services.issue_snapshot import build_issue_snapshot
 from app.services.task_queue import CANCEL_FLAG_TTL_SECONDS, cancel_flag_key
@@ -240,6 +244,7 @@ async def _get_owned_task(
 
 @router.post("", response_model=TaskRead, status_code=status.HTTP_201_CREATED)
 async def create_task(
+    request: Request,
     payload: TaskCreate,
     current_user: CurrentUser,
     session: DbSession,
@@ -251,6 +256,13 @@ async def create_task(
     idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ) -> TaskRead:
     """Create a durable task, run, snapshot artifact, and events idempotently."""
+    await enforce_rate_limit(
+        redis,
+        bucket="task_create:user",
+        subject=str(current_user.id),
+        limit=settings.RATE_LIMIT_TASK_CREATE_PER_MINUTE,
+        enabled=settings.RATE_LIMIT_ENABLED,
+    )
     if idempotency_key is None or not idempotency_key.strip():
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -299,6 +311,7 @@ async def create_task(
             "Repository not found",
         )
     repository, installation = repo_row[0], repo_row[1]
+    ensure_eval_repo_allowed(request, settings, repository)
 
     if (
         not repository.is_active
@@ -516,6 +529,19 @@ async def create_task(
                 )
 
             await session.flush()
+            await record_audit_log(
+                session,
+                actor_user_id=current_user.id,
+                actor_type="eval_service" if is_eval_service_actor(request) else "user",
+                action="task_create",
+                target_type="task",
+                target_id=str(task.id),
+                result="success",
+                metadata={
+                    "repository_id": str(repository.id),
+                    "issue_number": payload.issue_number,
+                },
+            )
     except IntegrityError:
         await session.rollback()
         raced_existing = (
@@ -569,6 +595,7 @@ async def create_task(
 
 @router.post("/{task_id}/cancel", response_model=TaskRead)
 async def cancel_task(
+    request: Request,
     task_id: UUID,
     current_user: CurrentUser,
     session: DbSession,
@@ -597,6 +624,15 @@ async def cancel_task(
 
     task.status = TaskStatus.CANCELLED
     task.failure_reason = "cancelled_by_user"
+    await record_audit_log(
+        session,
+        actor_user_id=current_user.id,
+        actor_type="eval_service" if is_eval_service_actor(request) else "user",
+        action="task_cancel",
+        target_type="task",
+        target_id=str(task.id),
+        result="success",
+    )
 
     latest_run = (
         await session.execute(
@@ -1474,14 +1510,23 @@ async def get_task_plan(
 
 @router.post("/{task_id}/plan/decision", response_model=PlanDecisionResponse)
 async def decide_task_plan(
+    request: Request,
     task_id: UUID,
     payload: PlanDecisionRequest,
     current_user: CurrentUser,
     session: DbSession,
+    settings: AppSettings,
     task_enqueuer: TaskEnqueuerDep,
     redis: RedisClient,
 ) -> PlanDecisionResponse:
     """Atomically record a single human plan decision and enqueue checkpoint resumption."""
+    await enforce_rate_limit(
+        redis,
+        bucket="decision:user",
+        subject=str(current_user.id),
+        limit=settings.RATE_LIMIT_DECISION_PER_MINUTE,
+        enabled=settings.RATE_LIMIT_ENABLED,
+    )
     task = await _get_owned_task(session, task_id, current_user.id)
 
     normalized_comment: str | None = None
@@ -1686,6 +1731,16 @@ async def decide_task_plan(
                 "decided_by": str(current_user.id),
             },
         )
+    )
+    await record_audit_log(
+        session,
+        actor_user_id=current_user.id,
+        actor_type="eval_service" if is_eval_service_actor(request) else "user",
+        action="plan_decision",
+        target_type="task",
+        target_id=str(task.id),
+        result="success",
+        metadata={"decision": payload.decision, "plan_version": updated_approval.plan_version},
     )
     await session.commit()
     await publish_stream_wakeup(redis, task_id=task.id, user_id=current_user.id)
@@ -2012,14 +2067,23 @@ async def get_task_final_review(
 
 @router.post("/{task_id}/final-review/decision", response_model=FinalReviewDecisionResponse)
 async def decide_final_review(
+    request: Request,
     task_id: UUID,
     payload: FinalReviewDecisionRequest,
     current_user: CurrentUser,
     session: DbSession,
+    settings: AppSettings,
     task_enqueuer: TaskEnqueuerDep,
     redis: RedisClient,
 ) -> FinalReviewDecisionResponse:
     """Atomically record a human final-review decision and enqueue PR publishing."""
+    await enforce_rate_limit(
+        redis,
+        bucket="decision:user",
+        subject=str(current_user.id),
+        limit=settings.RATE_LIMIT_DECISION_PER_MINUTE,
+        enabled=settings.RATE_LIMIT_ENABLED,
+    )
     task = await _get_owned_task(session, task_id, current_user.id)
 
     normalized_comment: str | None = None
@@ -2293,6 +2357,16 @@ async def decide_final_review(
             },
         )
     )
+    await record_audit_log(
+        session,
+        actor_user_id=current_user.id,
+        actor_type="eval_service" if is_eval_service_actor(request) else "user",
+        action="final_review_decision",
+        target_type="task",
+        target_id=str(task.id),
+        result="success",
+        metadata={"decision": payload.decision},
+    )
     await session.commit()
     await publish_stream_wakeup(redis, task_id=task.id, user_id=current_user.id)
 
@@ -2452,6 +2526,7 @@ async def refresh_task_pull_request(
 
 @router.post("/{task_id}/pull-request/retry", response_model=PullRequestRetryResponse)
 async def retry_task_pull_request(
+    request: Request,
     task_id: UUID,
     current_user: CurrentUser,
     session: DbSession,
@@ -2519,6 +2594,15 @@ async def retry_task_pull_request(
                 "requested_by": str(current_user.id),
             },
         )
+    )
+    await record_audit_log(
+        session,
+        actor_user_id=current_user.id,
+        actor_type="eval_service" if is_eval_service_actor(request) else "user",
+        action="pr_retry",
+        target_type="task",
+        target_id=str(task.id),
+        result="success",
     )
     await session.commit()
     await publish_stream_wakeup(redis, task_id=task.id, user_id=current_user.id)

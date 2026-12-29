@@ -6,6 +6,7 @@ from sqlalchemy import func, select
 from app.api.deps import AppSettings, CurrentUser, DbSession
 from app.models import DeadLetter
 from app.schemas import DeadLetterRead, PaginatedResponse
+from app.services.audit import record_audit_log
 
 router = APIRouter(prefix="/admin", tags=["admin"])
 
@@ -46,6 +47,16 @@ async def list_dead_letters(
         .scalars()
         .all()
     )
+    await record_audit_log(
+        session,
+        actor_user_id=current_user.id,
+        actor_type="user",
+        action="admin_list_dead_letters",
+        target_type="dead_letters",
+        result="success",
+        metadata={"limit": limit, "offset": offset, "total": total},
+    )
+    await session.commit()
     return PaginatedResponse[DeadLetterRead](
         items=[DeadLetterRead.model_validate(row) for row in rows],
         total=total,

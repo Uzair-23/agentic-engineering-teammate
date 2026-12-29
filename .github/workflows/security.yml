@@ -1,0 +1,75 @@
+name: Security Checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  secret-and-tracked-file-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Fail if sensitive files are tracked in git
+        run: |
+          tracked=$(git ls-files | grep -E '(^|/)\.env($|\.(?!example$))|\.(pem|key)$|id_rsa' || true)
+          if [ -n "$tracked" ]; then
+            echo "Sensitive files are tracked in git:"
+            echo "$tracked"
+            exit 1
+          fi
+
+      - name: Gitleaks secret scan
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  dependency-audits:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install uv and pip-audit
+        run: pip install uv pip-audit
+
+      - name: Audit Python dependencies (API & agent-worker)
+        run: |
+          for svc in services/api services/agent-worker services/sandbox-worker packages/shared-schemas; do
+            echo "Auditing $svc..."
+            (cd "$svc" && uv export --no-hashes --no-emit-project > /tmp/reqs.txt && pip-audit -r /tmp/reqs.txt)
+          done
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Audit Node dependencies (apps/web)
+        run: cd apps/web && npm ci && npm audit --audit-level=high
+
+  container-image-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build API image for vulnerability scan
+        run: docker build -t agentic-api:ci -f services/api/Dockerfile .
+
+      - name: Trivy container scan
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: agentic-api:ci
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          severity: HIGH,CRITICAL

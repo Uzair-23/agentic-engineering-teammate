@@ -140,6 +140,46 @@ class Settings(BaseSettings):
     ADMIN_EMAILS: Annotated[list[str], NoDecode] = Field(default_factory=list)
     METRICS_TOKEN: Annotated[SecretStr | None, BeforeValidator(_strip_optional_secret)] = None
 
+    # Authentication, Sessions, Eval Service Account & API Hardening
+    AUTH_MODE: Literal["dev", "github"] = "dev"
+    GITHUB_APP_CLIENT_ID: Annotated[str | None, BeforeValidator(_empty_str_to_none)] = None
+    GITHUB_APP_CLIENT_SECRET: Annotated[
+        SecretStr | None, BeforeValidator(_strip_optional_secret)
+    ] = None
+    GITHUB_OAUTH_AUTHORIZE_URL: AnyHttpUrl = AnyHttpUrl("https://github.com/login/oauth/authorize")
+    GITHUB_OAUTH_TOKEN_URL: AnyHttpUrl = AnyHttpUrl("https://github.com/login/oauth/access_token")
+    ALLOWED_GITHUB_LOGINS: Annotated[list[str], NoDecode] = Field(default_factory=list)
+    SESSION_IDLE_TTL_SECONDS: int = Field(default=1800, ge=60, le=86400)
+    SESSION_ABSOLUTE_TTL_SECONDS: int = Field(default=43200, ge=300, le=604800)
+    COOKIE_SECURE: bool | None = None
+
+    EVAL_SERVICE_TOKEN: Annotated[SecretStr | None, BeforeValidator(_strip_optional_secret)] = None
+    EVAL_ALLOWED_REPOS: Annotated[list[str], NoDecode] = Field(default_factory=list)
+
+    TRUSTED_PROXY_IPS: Annotated[list[str], NoDecode] = Field(
+        default_factory=lambda: ["127.0.0.1", "::1"],
+    )
+    MAX_REQUEST_BODY_BYTES: int = Field(default=1_048_576, ge=1024, le=50_000_000)
+    RATE_LIMIT_ENABLED: bool = True
+    RATE_LIMIT_GENERAL_PER_MINUTE: int = Field(default=120, ge=1)
+    RATE_LIMIT_TASK_CREATE_PER_MINUTE: int = Field(default=10, ge=1)
+    RATE_LIMIT_DECISION_PER_MINUTE: int = Field(default=20, ge=1)
+    RATE_LIMIT_LOGIN_PER_MINUTE: int = Field(default=15, ge=1)
+
+    def effective_cookie_secure(self) -> bool:
+        """Return whether session/CSRF cookies require HTTPS."""
+        if self.COOKIE_SECURE is not None:
+            return self.COOKIE_SECURE
+        return self.ENVIRONMENT != "development"
+
+    def session_cookie_name(self) -> str:
+        """Return __Host-session when Secure cookies are active, else session for local HTTP."""
+        return "__Host-session" if self.effective_cookie_secure() else "session"
+
+    def csrf_cookie_name(self) -> str:
+        """Return __Host-csrf when Secure cookies are active, else csrf_token for local HTTP."""
+        return "__Host-csrf" if self.effective_cookie_secure() else "csrf_token"
+
     # LLM Pricing & Limit Visibility (read-only estimates for API usage endpoints)
     LLM_PRIMARY_MODEL: str = "openai/gpt-oss-120b"
     LLM_PRIMARY_RPM: int = Field(default=30, ge=1)
@@ -310,6 +350,86 @@ class Settings(BaseSettings):
             raise ValidationError.from_exception_data(self.__class__.__name__, errors)
 
         return self
+
+    @model_validator(mode="after")
+    def _validate_security_requirements(self) -> Settings:
+        errors: list[InitErrorDetails] = []
+        if self.AUTH_MODE == "dev" and self.ENVIRONMENT in {"staging", "production"}:
+            errors.append(
+                _field_error(
+                    "AUTH_MODE",
+                    "dev auth mode is forbidden outside development",
+                )
+            )
+        if self.AUTH_MODE == "github":
+            if not self.GITHUB_APP_CLIENT_ID:
+                errors.append(
+                    _field_error(
+                        "GITHUB_APP_CLIENT_ID",
+                        "is required when AUTH_MODE=github",
+                    )
+                )
+            if self.GITHUB_APP_CLIENT_SECRET is None:
+                errors.append(
+                    _field_error(
+                        "GITHUB_APP_CLIENT_SECRET",
+                        "is required when AUTH_MODE=github",
+                    )
+                )
+            if self.WEB_BASE_URL is None:
+                errors.append(
+                    _field_error(
+                        "WEB_BASE_URL",
+                        "is required when AUTH_MODE=github",
+                    )
+                )
+            if not self.ALLOWED_GITHUB_LOGINS:
+                errors.append(
+                    _field_error(
+                        "ALLOWED_GITHUB_LOGINS",
+                        "must list at least one GitHub login when AUTH_MODE=github",
+                    )
+                )
+        if self.EVAL_SERVICE_TOKEN is not None and self.ENVIRONMENT == "production":
+            errors.append(
+                _field_error(
+                    "EVAL_SERVICE_TOKEN",
+                    "must not be configured in production",
+                )
+            )
+        if errors:
+            raise ValidationError.from_exception_data(self.__class__.__name__, errors)
+        return self
+
+    @field_validator(
+        "ALLOWED_GITHUB_LOGINS",
+        "EVAL_ALLOWED_REPOS",
+        "TRUSTED_PROXY_IPS",
+        mode="before",
+    )
+    @classmethod
+    def _parse_str_list(cls, value: Any) -> list[str]:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            stripped = value.strip()
+            if not stripped:
+                return []
+            if stripped.startswith("["):
+                decoded = json.loads(stripped)
+                if not isinstance(decoded, list) or not all(
+                    isinstance(item, str) for item in decoded
+                ):
+                    raise ValueError("must be a list of strings")
+                return list(dict.fromkeys(item.strip().lower() for item in decoded if item.strip()))
+            return list(
+                dict.fromkeys(item.strip().lower() for item in stripped.split(",") if item.strip())
+            )
+        if isinstance(value, list):
+            if not all(isinstance(item, str) for item in value):
+                raise ValueError("must be a list of strings")
+            return list(dict.fromkeys(item.strip().lower() for item in value if item.strip()))
+        raise ValueError("must be a list of strings or a comma-separated string")
 
     @staticmethod
     def _check_private_key_path(key_path: Path) -> str | None:
