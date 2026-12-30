@@ -1,0 +1,51 @@
+{$APP_DOMAIN} {
+    encode zstd gzip
+
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Referrer-Policy "strict-origin-when-cross-origin"
+        Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self' https://github.com"
+        -Server
+    }
+
+    # Never expose internal metrics or API schema docs publicly.
+    @blocked path /metrics /metrics/* /docs /docs/* /redoc /redoc/* /openapi.json
+    handle @blocked {
+        respond 404
+    }
+
+    # SSE streams must disable response buffering so events flush immediately.
+    @sse path /api/v1/stream /api/v1/tasks/*/stream
+    handle @sse {
+        reverse_proxy api:8000 {
+            flush_interval -1
+            header_up X-Real-IP {remote_host}
+        }
+    }
+
+    # API routes with bounded request body size.
+    handle /api/* {
+        request_body {
+            max_size 1MB
+        }
+        reverse_proxy api:8000 {
+            header_up X-Real-IP {remote_host}
+        }
+    }
+
+    # Health check endpoint (public, minimal JSON only).
+    handle /health {
+        reverse_proxy api:8000 {
+            header_up X-Real-IP {remote_host}
+        }
+    }
+
+    # Next.js frontend.
+    handle {
+        reverse_proxy web:3000 {
+            header_up X-Real-IP {remote_host}
+        }
+    }
+}

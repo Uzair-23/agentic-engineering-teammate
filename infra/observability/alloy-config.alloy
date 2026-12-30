@@ -1,0 +1,52 @@
+// Grafana Alloy configuration: scrapes internal API & worker /metrics
+// and ships container logs to Grafana Cloud using Docker secrets.
+
+local.file "metrics_token" {
+  filename  = "/run/secrets/metrics_token"
+  is_secret = true
+}
+
+local.file "grafana_api_key" {
+  filename  = "/run/secrets/grafana_cloud_api_key"
+  is_secret = true
+}
+
+prometheus.scrape "agentic_internal" {
+  targets = [
+    {"__address__" = "api:8000", "service" = "api"},
+    {"__address__" = "agent-worker:9101", "service" = "agent-worker"},
+  ]
+  metrics_path    = "/metrics"
+  scrape_interval = "30s"
+  bearer_token    = local.file.metrics_token.content
+  forward_to      = [prometheus.remote_write.grafana_cloud.receiver]
+}
+
+prometheus.remote_write "grafana_cloud" {
+  endpoint {
+    url = sys.env("GRAFANA_PROM_URL")
+    basic_auth {
+      username = sys.env("GRAFANA_PROM_USER")
+      password = local.file.grafana_api_key.content
+    }
+  }
+}
+
+local.file_match "docker_logs" {
+  path_targets = [{"__path__" = "/var/lib/docker/containers/*/*-json.log"}]
+}
+
+loki.source.file "docker_containers" {
+  targets    = local.file_match.docker_logs.targets
+  forward_to = [loki.write.grafana_cloud.receiver]
+}
+
+loki.write "grafana_cloud" {
+  endpoint {
+    url = sys.env("GRAFANA_LOKI_URL")
+    basic_auth {
+      username = sys.env("GRAFANA_LOKI_USER")
+      password = local.file.grafana_api_key.content
+    }
+  }
+}

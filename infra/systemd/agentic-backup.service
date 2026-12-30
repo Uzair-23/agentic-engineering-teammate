@@ -1,0 +1,9 @@
+[Unit]
+Description=Encrypted PostgreSQL backup for Agentic Teammate
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=/opt/agentic/env/staging.env
+ExecStart=/opt/agentic/app/scripts/ops/backup.sh
