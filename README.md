@@ -210,34 +210,3 @@ To enable branch and **draft** PR creation on a repository you control:
    GITHUB_WRITE_ENABLED=true
    ```
 4. **Approve in the dashboard**: On `/tasks/<task-id>`, click **Approve and create draft PR** and confirm the dialog. The worker verifies the approval hashes, creates the branch and commit via Git Data APIs, opens a **draft** pull request (`draft=true`), and links it to the task and `/tasks/<task-id>/report`. It never merges PRs or force-pushes.
-
-## Deploy on EC2
-
-Run these steps on an Ubuntu EC2 VM (user `ubuntu`) with Docker and Docker Compose v2 installed and ports `80`/`443` open in the security group:
-
-```bash
-# 1. Create directories and clone the repo
-sudo mkdir -p /opt/agentic/app /opt/agentic/secrets /opt/agentic/env
-sudo chown -R ubuntu:ubuntu /opt/agentic
-git clone <repo-url> /opt/agentic/app
-cd /opt/agentic/app
-
-# 2. Populate environment file and Docker secrets (see .env.staging.example for the full list)
-cp .env.staging.example /opt/agentic/env/staging.env
-chmod 600 /opt/agentic/env/staging.env
-
-# Generate bcrypt hash for the temporary Caddy basic-auth gate
-docker run --rm caddy:2.8-alpine caddy hash-password --plaintext '<strong-password>'
-# Paste the hash into BASIC_AUTH_HASH in /opt/agentic/env/staging.env
-
-# Create all required secret files under /opt/agentic/secrets/ and lock down permissions
-chmod 700 /opt/agentic/secrets
-chmod 600 /opt/agentic/secrets/*
-
-# 3. Deploy (pulls, builds with NEXT_PUBLIC_API_BASE_URL, runs migrations, starts stack, runs smoke checks)
-./scripts/ops/deploy.sh
-
-# 4. Tail logs or roll back if needed
-./scripts/ops/logs.sh          # or: ./scripts/ops/logs.sh api caddy
-./scripts/ops/rollback.sh --previous-commit
-```
