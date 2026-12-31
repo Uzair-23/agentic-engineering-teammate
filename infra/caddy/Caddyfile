@@ -16,6 +16,20 @@
         respond 404
     }
 
+    # Temporary outer access gate: substitute for the real login of Prompt 4.
+    # Protects all routes except POST /api/v1/webhooks/github (which GitHub signs
+    # with X-Hub-Signature-256) and blocked internal endpoints above.
+    @protected {
+        not {
+            method POST
+            path /api/v1/webhooks/github
+        }
+        not path /metrics /metrics/* /docs /docs/* /redoc /redoc/* /openapi.json
+    }
+    basic_auth @protected {
+        {$BASIC_AUTH_USER} {$BASIC_AUTH_HASH}
+    }
+
     # SSE streams must disable response buffering so events flush immediately.
     @sse path /api/v1/stream /api/v1/tasks/*/stream
     handle @sse {
@@ -35,7 +49,7 @@
         }
     }
 
-    # Health check endpoint (public, minimal JSON only).
+    # Health check endpoint (protected by basic_auth above).
     handle /health {
         reverse_proxy api:8000 {
             header_up X-Real-IP {remote_host}
