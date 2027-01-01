@@ -33,12 +33,9 @@ export function getPollIntervalMs(task: Pick<Task, "status" | "current_stage">):
 
 export function canCancelTaskStatus(status: TaskStatus): boolean {
   return (
-    status === "CREATED" ||
-    status === "QUEUED" ||
-    status === "ANALYZING" ||
-    status === "AWAITING_PLAN_APPROVAL" ||
-    status === "PLANNING_APPROVED" ||
-    status === "CODING"
+    status !== "COMPLETED" &&
+    status !== "FAILED" &&
+    status !== "CANCELLED"
   );
 }
 

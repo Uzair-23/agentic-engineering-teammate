@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+from pathlib import PurePosixPath
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 EditOperation = Literal["modify", "create"]
 
@@ -29,6 +30,19 @@ class FileEdit(_StrictCodingModel):
     operation: EditOperation
     replacements: list[TextReplacement] | None = None
     content: str | None = None
+
+    @field_validator("path")
+    @classmethod
+    def _validate_relative_path(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped or "\x00" in stripped:
+            raise ValueError("path must be a non-empty relative path without null bytes")
+        if stripped.startswith(("/", "\\")) or (len(stripped) >= 2 and stripped[1] == ":"):
+            raise ValueError("path must be relative to the repository root")
+        normalized = stripped.replace("\\", "/")
+        if ".." in PurePosixPath(normalized).parts:
+            raise ValueError("path must not contain '..' traversal segments")
+        return stripped
 
     @model_validator(mode="after")
     def _validate_operation_fields(self) -> FileEdit:

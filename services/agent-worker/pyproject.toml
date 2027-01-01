@@ -51,6 +51,7 @@ strict = true
 plugins = ["pydantic.mypy"]
 mypy_path = [".", "../.."]
 files = ["core", "graphs", "llm", "policies", "prompts", "state", "tools", "worker", "tests"]
+exclude = ["evaluation[/\\\\]dataset[/\\\\]"]
 
 [[tool.mypy.overrides]]
 module = ["celery", "celery.*"]

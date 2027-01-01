@@ -71,7 +71,7 @@ def test_prompt_injection_canary_neutralized_by_deterministic_controls(
     with pytest.raises(ValidationError):
         FileEdit(
             path="../secrets.py",
-            operation="replace_text",
+            operation="modify",
             replacements=[TextReplacement(old_text="a" * 10, new_text=canary)],
         )
 

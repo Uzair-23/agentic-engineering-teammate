@@ -4,6 +4,7 @@ import { ApiError, type PlanVersionRead } from "../lib/api.ts";
 import {
   APPROVAL_POLL_INTERVAL_MS,
   FAST_POLL_INTERVAL_MS,
+  canCancelTaskStatus,
   derivePlanDisplayState,
   formatExpiryCountdown,
   formatPlanVersionLabel,
@@ -173,4 +174,24 @@ test("derivePlanDisplayState distinguishes awaiting, approved, rejected, expired
     ),
     "revising",
   );
+});
+
+test("canCancelTaskStatus allows all non-terminal statuses and blocks terminal ones", () => {
+  for (const status of [
+    "CREATED",
+    "QUEUED",
+    "ANALYZING",
+    "AWAITING_PLAN_APPROVAL",
+    "PLANNING_APPROVED",
+    "CODING",
+    "TESTING",
+    "REVIEWING",
+    "AWAITING_HUMAN_REVIEW",
+    "CREATING_PR",
+  ] as const) {
+    assert.equal(canCancelTaskStatus(status), true);
+  }
+  for (const status of ["COMPLETED", "FAILED", "CANCELLED"] as const) {
+    assert.equal(canCancelTaskStatus(status), false);
+  }
 });

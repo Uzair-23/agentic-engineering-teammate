@@ -63,6 +63,11 @@ def test_load_settings_succeeds_with_valid_env(monkeypatch: pytest.MonkeyPatch) 
         {
             "ENVIRONMENT": " Staging ",
             "LOG_LEVEL": "debug",
+            "AUTH_MODE": "github",
+            "GITHUB_APP_CLIENT_ID": "Iv1.testclientid",
+            "GITHUB_APP_CLIENT_SECRET": "test-client-secret",
+            "WEB_BASE_URL": "https://staging.example.com",
+            "ALLOWED_GITHUB_LOGINS": "octocat",
         },
     )
 
