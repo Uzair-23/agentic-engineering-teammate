@@ -1822,6 +1822,14 @@ class SandboxManager:
     async def _stash_workspace_for_baseline(self, info: SandboxInfo) -> bool:
         """Stash any modified/untracked changes so baseline runs on unmodified base_sha."""
         git_prefix = self._git_prefix()
+        # Unstage any intent-to-add (`git add -N`) entries from diff hashing before stashing.
+        await asyncio.to_thread(
+            self._docker.exec_in_container,
+            info.container_id,
+            [*git_prefix, "reset", "-q"],
+            user=EXPECTED_SANDBOX_USER,
+            workdir="/workspace",
+        )
         status_out = await asyncio.to_thread(
             self._docker.exec_in_container,
             info.container_id,
@@ -1838,7 +1846,18 @@ class SandboxManager:
         stash_out = await asyncio.to_thread(
             self._docker.exec_in_container,
             info.container_id,
-            [*git_prefix, "stash", "push", "--include-untracked", "-m", "agentic-baseline"],
+            [
+                *git_prefix,
+                "-c",
+                "user.name=sandbox",
+                "-c",
+                "user.email=sandbox@localhost",
+                "stash",
+                "push",
+                "--include-untracked",
+                "-m",
+                "agentic-baseline",
+            ],
             user=EXPECTED_SANDBOX_USER,
             workdir="/workspace",
         )

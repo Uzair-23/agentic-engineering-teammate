@@ -248,15 +248,25 @@ def build_verification_nodes(
         await _enter_node("repair", state, status=TaskStatus.CODING)
         sandbox = _require_sandbox(ctx)
         plan = await _load_plan(state)
-        relevant, _ = await _load_effective_relevant_and_broad(state, plan)
+        relevant, broad = await _load_effective_relevant_and_broad(state, plan)
 
         attempt = int(state.get("repair_attempts") or 0) + 1
         sandbox_run_id = str(state["sandbox_run_id"])
         base_sha = str(state.get("sandbox_base_sha") or state.get("commit_sha") or "")
         allowed_paths = approved_scope_paths(plan)
-        failures_before_list = [
+        combined_failures = [
             f for f in relevant.failures if not f.flaky and f.origin != "pre_existing"
         ]
+        if broad is not None:
+            combined_failures.extend(
+                f for f in broad.failures if not f.flaky and f.origin != "pre_existing"
+            )
+        seen_failure_keys: set[str] = set()
+        failures_before_list = []
+        for failure in combined_failures:
+            if failure.test_id not in seen_failure_keys:
+                seen_failure_keys.add(failure.test_id)
+                failures_before_list.append(failure)
         failures_before_count = len(failures_before_list)
         failures_before_sig = compute_failure_signature(failures_before_list)
         started_t = time.monotonic()
@@ -327,6 +337,12 @@ def build_verification_nodes(
         )
         if not validation.valid:
             # Never apply out-of-scope edits; escalate to human review.
+            failure_label = (
+                "REPAIR_OUT_OF_SCOPE"
+                if validation.failure_reason is None
+                or validation.failure_reason == "SCOPE_VIOLATION"
+                else validation.failure_reason
+            )
             duration_s = round(time.monotonic() - started_t, 3)
             rec = RepairAttemptRecord(
                 attempt=attempt,
@@ -335,7 +351,7 @@ def build_verification_nodes(
                 tokens_used=llm_resp.usage.total_tokens,
                 llm_calls=1,
                 duration_s=duration_s,
-                result="REPAIR_OUT_OF_SCOPE",
+                result=failure_label,
             )
             hist_art_id = await _save_artifact(
                 ctx.session_factory,
@@ -361,7 +377,7 @@ def build_verification_nodes(
                     str(hist_art_id),
                 ],
                 "repair_decision_action": "finalize_verification",
-                "verification_reasons": ["REPAIR_OUT_OF_SCOPE"],
+                "verification_reasons": [failure_label],
                 "current_stage": "repair",
             }
 
@@ -473,6 +489,7 @@ def build_verification_nodes(
                 except SandboxClientError as exc:
                     raise _map_sandbox_err(exc, stage="repair") from exc
 
+        failures_after_count = failures_before_count
         if failures_before_list:
             try:
                 rerun_raw = await sandbox.run_tests(
@@ -480,6 +497,9 @@ def build_verification_nodes(
                     scope=allowed_paths,
                     mode="rerun_failed",
                     test_ids=[f.test_id for f in failures_before_list],
+                )
+                failures_after_count = (
+                    0 if rerun_raw.exit_code == 0 else max(len(rerun_raw.failures), 1)
                 )
                 await _save_artifact(
                     ctx.session_factory,
@@ -508,7 +528,7 @@ def build_verification_nodes(
             code_edits_artifact_id=str(edits_art_id),
             code_diff_artifact_id=str(diff_art_id),
             failures_before=failures_before_count,
-            failures_after=failures_before_count,
+            failures_after=failures_after_count,
             tokens_used=llm_resp.usage.total_tokens,
             llm_calls=1,
             duration_s=duration_s,

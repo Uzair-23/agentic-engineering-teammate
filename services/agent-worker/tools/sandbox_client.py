@@ -84,6 +84,10 @@ class SandboxNotFoundError(SandboxClientError):
     """Raised when a sandbox container is missing or already destroyed."""
 
 
+class SandboxConflictError(SandboxClientError):
+    """Raised when a sandbox with the same run_id already exists (HTTP 409)."""
+
+
 class SandboxCommandPolicyError(SandboxClientError):
     """Raised when a command fails the allowlist policy."""
 
@@ -330,8 +334,10 @@ class SandboxClient:
 
         if status == 401 or error_code == "UNAUTHORIZED":
             return SandboxUnauthorizedError(message, error_code=error_code, status_code=status)
-        if status == 404 or error_code == "SANDBOX_NOT_FOUND":
+        if error_code == "SANDBOX_NOT_FOUND" or (status == 404 and error_code != "NOT_FOUND"):
             return SandboxNotFoundError(message, error_code=error_code, status_code=status)
+        if status == 409 or error_code == "SANDBOX_CONFLICT":
+            return SandboxConflictError(message, error_code=error_code, status_code=status)
         if status == 408 or error_code == "SANDBOX_TIMEOUT":
             return SandboxTimeoutError(message, error_code=error_code, status_code=status)
         if status == 413 or error_code in {

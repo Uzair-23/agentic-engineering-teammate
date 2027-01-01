@@ -40,6 +40,7 @@ from state.investigation import InvestigationState
 from tools.sandbox_client import (
     SandboxClient,
     SandboxClientError,
+    SandboxConflictError,
     SandboxEditFailedError,
     SandboxNotFoundError,
     SandboxScopeViolationError,
@@ -293,6 +294,11 @@ def build_coding_nodes(
                 name=ctx.repository.name,
                 base_sha=base_sha_raw,
             )
+        except SandboxConflictError:
+            try:
+                meta = await sandbox.get_sandbox(str(ctx.run_id))
+            except SandboxClientError as get_exc:
+                raise map_sandbox_exception(get_exc, stage="create_sandbox") from get_exc
         except SandboxClientError as exc:
             raise map_sandbox_exception(exc, stage="create_sandbox") from exc
 

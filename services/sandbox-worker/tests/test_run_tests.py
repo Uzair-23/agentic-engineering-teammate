@@ -304,3 +304,26 @@ def test_baseline_timeout_destroys_sandbox_cleanly() -> None:
     assert data["timed_out"] is True
     assert data["sandbox_destroyed"] is True
     assert backend.containers == {}
+
+
+def test_baseline_stash_resets_index_and_sets_git_identity() -> None:
+    backend = MockRunTestsDockerBackend()
+    client = _make_client(backend)
+
+    resp = client.post(
+        "/v1/sandboxes/run-tests-1/run-tests",
+        headers={"Authorization": f"Bearer {_TOKEN}"},
+        json={"scope": ["tests/test_calc.py"], "mode": "relevant", "baseline": True},
+    )
+    assert resp.status_code == 200
+
+    reset_idx = next(
+        i for i, cmd in enumerate(backend.exec_history) if "reset" in cmd and "-q" in cmd
+    )
+    stash_idx = next(
+        i for i, cmd in enumerate(backend.exec_history) if "stash" in cmd and "push" in cmd
+    )
+    assert reset_idx < stash_idx
+    stash_cmd = backend.exec_history[stash_idx]
+    assert "user.name=sandbox" in stash_cmd
+    assert "user.email=sandbox@localhost" in stash_cmd

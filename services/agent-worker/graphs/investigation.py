@@ -389,11 +389,17 @@ def build_investigation_graph(
             "current_stage": "repository_recon",
         }
 
+    async def _require_repo_path(state: InvestigationState) -> str:
+        """Return existing checkout directory or re-checkout on checkpoint resume."""
+        repo_path = state.get("repo_path")
+        if not repo_path or not Path(repo_path).is_dir():
+            report = await ctx.ensure_checkout()
+            return report.workspace_path
+        return repo_path
+
     async def discover_files_node(state: InvestigationState) -> dict[str, Any]:
         await _enter_node("discover_files", state)
-        repo_path = state.get("repo_path")
-        if not repo_path:
-            raise RuntimeError("repo_path missing before discover_files")
+        repo_path = await _require_repo_path(state)
 
         understanding_data = await _load_artifact(
             ctx.session_factory,
@@ -502,9 +508,7 @@ def build_investigation_graph(
 
     async def collect_evidence_node(state: InvestigationState) -> dict[str, Any]:
         await _enter_node("collect_evidence", state)
-        repo_path = state.get("repo_path")
-        if not repo_path:
-            raise RuntimeError("repo_path missing before collect_evidence")
+        repo_path = await _require_repo_path(state)
 
         understanding = IssueUnderstandingOutput.model_validate(
             await _load_artifact(ctx.session_factory, str(state["issue_understanding_artifact_id"]))
@@ -681,9 +685,7 @@ def build_investigation_graph(
 
     async def verify_report_node(state: InvestigationState) -> dict[str, Any]:
         await _enter_node("verify_report", state)
-        repo_path = state.get("repo_path")
-        if not repo_path:
-            raise RuntimeError("repo_path missing before verify_report")
+        repo_path = await _require_repo_path(state)
         repo_root = Path(repo_path)
 
         draft = LLMInvestigationDraft.model_validate(
@@ -816,9 +818,7 @@ def build_investigation_graph(
         if llm_calls >= MAX_LLM_CALLS_PER_RUN:
             raise RuntimeError("Exceeded maximum LLM calls per run")
 
-        repo_path = state.get("repo_path")
-        if not repo_path:
-            raise RuntimeError("repo_path missing before refine")
+        repo_path = await _require_repo_path(state)
 
         understanding = IssueUnderstandingOutput.model_validate(
             await _load_artifact(ctx.session_factory, str(state["issue_understanding_artifact_id"]))

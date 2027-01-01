@@ -40,6 +40,7 @@ from github_client import (
     WriteDisabledError,
 )
 from langgraph.types import interrupt
+from pydantic import ValidationError
 from shared_schemas import (
     CodeDiffArtifactMetadata,
     ImplementationPlan,
@@ -251,7 +252,11 @@ async def _load_test_run_claims(
         )
 
     for row in rows:
-        tr = TestRunResult.model_validate(row.artifact_metadata)
+        try:
+            tr = TestRunResult.model_validate(row.artifact_metadata)
+        except ValidationError:
+            # Skip non-TestRunResult rows (e.g. aggregate_tests_node summary).
+            continue
         key = (tr.phase, tr.command)
         if key in seen_phases:
             continue

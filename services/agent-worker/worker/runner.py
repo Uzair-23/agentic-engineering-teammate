@@ -405,7 +405,16 @@ async def run_investigation_async(
             if (
                 run.status in _TERMINAL_STATUSES
                 or task.status in _TERMINAL_STATUSES
-                or task.status in {TaskStatus.AWAITING_PLAN_APPROVAL, TaskStatus.PLANNING_APPROVED}
+                or task.status
+                in {
+                    TaskStatus.AWAITING_PLAN_APPROVAL,
+                    TaskStatus.PLANNING_APPROVED,
+                    TaskStatus.CODING,
+                    TaskStatus.TESTING,
+                    TaskStatus.REVIEWING,
+                    TaskStatus.AWAITING_HUMAN_REVIEW,
+                    TaskStatus.CREATING_PR,
+                }
                 or task.current_stage in _INVESTIGATION_DONE_STAGES
             ):
                 _LOGGER.info(
@@ -834,7 +843,19 @@ async def run_resume_async(
                 and task.status == TaskStatus.CREATING_PR
                 and task.current_stage == "pr_retry_available"
             )
-            if (approval.applied_at is not None and not is_pr_retry) or (
+            is_stuck_recovery = (
+                int(run.stuck_recovery_count or 0) > 0
+                and approval.decision == "approved"
+                and task.status
+                in {
+                    TaskStatus.PLANNING_APPROVED,
+                    TaskStatus.CODING,
+                    TaskStatus.TESTING,
+                    TaskStatus.REVIEWING,
+                    TaskStatus.CREATING_PR,
+                }
+            )
+            if (approval.applied_at is not None and not is_pr_retry and not is_stuck_recovery) or (
                 task.status in _TERMINAL_STATUSES
             ):
                 _LOGGER.info(
@@ -885,7 +906,7 @@ async def run_resume_async(
             redis_client=resolved_redis,
             session_factory=resolved_session_factory,
         ):
-            raise TaskCancelledError(task_uuid, "await_plan_approval")
+            raise TaskCancelledError(task_uuid, current_stage)
 
         async def _check_cancelled(stage_name: str) -> None:
             if await _is_cancelled(

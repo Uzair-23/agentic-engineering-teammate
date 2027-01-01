@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import math
+import re
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Literal, NoReturn, cast
 from uuid import UUID
@@ -2033,10 +2034,13 @@ async def get_task_final_review(
     )
     pr_title = build_pr_title(task.issue_number, task.issue_title)
     pr_body = build_pr_body(pr_inputs, max_chars=settings.PR_BODY_MAX_CHARS)
+    clean_prefix = settings.PR_BRANCH_PREFIX.strip() or "agent/"
+    if not clean_prefix.endswith("/"):
+        clean_prefix = f"{clean_prefix}/"
+    task_short = re.sub(r"[^a-z0-9]", "", str(task.id).lower())[:8] or "task"
+    run_short = re.sub(r"[^a-z0-9]", "", str(ver_artifact.run_id).lower())[:8] or "run"
     branch_name = (
-        pr_row.branch_name
-        if pr_row is not None
-        else f"{settings.PR_BRANCH_PREFIX}issue-{task.issue_number}-{str(task.id)[:8]}"
+        pr_row.branch_name if pr_row is not None else f"{clean_prefix}{task_short}-{run_short}"
     )
 
     ver_hash = compute_canonical_hash(ver_result)

@@ -177,7 +177,12 @@ def build_testing_nodes(
         disc_id = state.get("discovered_files_artifact_id")
         if disc_id:
             disc_raw = await _load_testing_artifact(ctx.session_factory, str(disc_id))
-            raw_files = disc_raw.get("files") or disc_raw.get("inventory") or []
+            raw_files = (
+                disc_raw.get("files")
+                or disc_raw.get("inventory")
+                or disc_raw.get("candidates")
+                or []
+            )
             for entry in raw_files:
                 if isinstance(entry, str):
                     file_inventory.append(entry)
@@ -427,7 +432,13 @@ def build_testing_nodes(
                 ctx.session_factory, str(state["relevant_test_artifact_id"])
             )
         )
-        failed_ids = [f.test_id for f in relevant.failures]
+        failed_ids = [f.test_id for f in relevant.failures if f.test_id]
+        if not failed_ids:
+            return {
+                "rerun_test_artifact_id": None,
+                "test_outcome": relevant.classification,
+                "current_stage": "rerun_failed",
+            }
         selected = SelectedTestsInfo.model_validate(
             await _load_testing_artifact(
                 ctx.session_factory, str(state["selected_tests_artifact_id"])

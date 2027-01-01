@@ -1225,3 +1225,26 @@ def test_structural_no_github_write_reachable_without_final_review_guard(tmp_pat
                 assert guard_idx < first_write_idx, (
                     f"{node.name} must call require_approved_final_review BEFORE GitHub writes"
                 )
+
+
+@pytest.mark.asyncio
+async def test_load_test_run_claims_skips_aggregate_test_run_artifacts() -> None:
+    db, _ = _seed_ready_for_review_db()
+    run_uuid = db.run.id
+    ver_art = next(a for a in db.artifacts.values() if a.artifact_type == "verification_result")
+    agg_id = uuid.uuid4()
+    db.artifacts[agg_id] = Artifact(
+        id=agg_id,
+        run_id=run_uuid,
+        artifact_type="test_run",
+        artifact_metadata={"relevant": {"exit_code": 0}, "broad": None, "failure_labels": []},
+        created_at=datetime.now(UTC),
+    )
+    ver_result = VerificationResult.model_validate(ver_art.artifact_metadata)
+    async with db.session_factory()() as session:
+        claims = await publish_mod._load_test_run_claims(
+            session,
+            run_id=run_uuid,
+            verification=ver_result,
+        )
+    assert len(claims) >= 1

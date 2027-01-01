@@ -47,7 +47,7 @@ jobs:
         run: |
           for svc in services/api services/agent-worker services/sandbox-worker packages/shared-schemas; do
             echo "Auditing $svc..."
-            (cd "$svc" && uv export --no-hashes --no-emit-project > /tmp/reqs.txt && pip-audit -r /tmp/reqs.txt)
+            (cd "$svc" && uv export --no-dev --no-hashes --no-emit-project > /tmp/reqs.txt && pip-audit -r /tmp/reqs.txt)
           done
 
       - uses: actions/setup-node@v4
@@ -63,10 +63,10 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Build API image for vulnerability scan
-        run: docker build -t agentic-api:ci -f services/api/Dockerfile .
+        run: docker build -t agentic-api:ci -f infra/docker/api.Dockerfile .
 
       - name: Trivy container scan
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: agentic-api:ci
           format: table

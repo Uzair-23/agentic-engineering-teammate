@@ -22,7 +22,9 @@ from shared_schemas import (
 from policies.edit_validation import validate_edits_before_sandbox
 from tools.sandbox_client import (
     SandboxClient,
+    SandboxClientError,
     SandboxCommandPolicyError,
+    SandboxConflictError,
     SandboxEditFailedError,
     SandboxNotFoundError,
     SandboxScopeViolationError,
@@ -337,6 +339,44 @@ async def test_sandbox_client_error_mappings_and_timeout_handling() -> None:
             await client.run_allowed_command(run_id, command="pytest -q")
 
     assert any(r.tool_name == "run_allowed_command" and r.status == "failed" for r in db.rows)
+
+
+@pytest.mark.asyncio
+async def test_sandbox_client_distinguishes_404_not_found_and_409_conflict() -> None:
+    db = _InMemoryToolAuditDB()
+    audit = AuditRecorder(db.session_factory())
+    run_uuid = uuid.uuid4()
+    run_id = str(run_uuid)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/sandboxes":
+            return httpx.Response(
+                409, json={"error_code": "SANDBOX_CONFLICT", "message": "already exists"}
+            )
+        if request.url.path == f"/v1/sandboxes/{run_id}/read-file":
+            return httpx.Response(404, json={"error_code": "NOT_FOUND", "message": "missing file"})
+        return httpx.Response(404, json={"error_code": "SANDBOX_NOT_FOUND", "message": "gone"})
+
+    async with SandboxClient(
+        "http://sandbox-manager:8090",
+        "tok",
+        audit=audit,
+        db_run_id=run_uuid,
+        transport=httpx.MockTransport(handler),
+    ) as client:
+        with pytest.raises(SandboxConflictError):
+            await client.create_sandbox(
+                run_id=run_id,
+                task_id=str(uuid.uuid4()),
+                installation_id=1,
+                owner="acme",
+                name="repo",
+                base_sha="a" * 40,
+            )
+        with pytest.raises(SandboxClientError) as file_exc:
+            await client.read_workspace_file(run_id, relative_path="missing.py")
+        assert not isinstance(file_exc.value, SandboxNotFoundError)
+        assert file_exc.value.error_code == "NOT_FOUND"
 
 
 def test_validate_edits_before_sandbox_enforces_scope_denylist_and_limits() -> None:
